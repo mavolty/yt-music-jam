@@ -364,6 +364,189 @@
     return { videoId, title, artist, art };
   }
 
+  // ---------- YTM lyrics ----------
+
+  const YTM_FETCH_TIMEOUT = 8000;
+  const DURATION_WAIT_MS = 8000;
+
+  async function ytmPost(path, body) {
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(YTM_FETCH_TIMEOUT)
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
+
+  function walk(root, visitor) {
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (visitor(node) === true) return;
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+      } else {
+        for (const val of Object.values(node)) {
+          if (val && typeof val === 'object') stack.push(val);
+        }
+      }
+    }
+  }
+
+  function parseLengthText(text) {
+    if (typeof text !== 'string') return null;
+    const parts = text.trim().split(':').map(Number);
+    if (parts.length < 2 || parts.length > 3 || parts.some(n => !Number.isFinite(n) || n < 0)) return null;
+    return parts.reduce((acc, n) => acc * 60 + n, 0);
+  }
+
+  function parseNextResponse(data, videoId) {
+    if (!data) return { browseId: null, isVideo: false, duration: null, title: '', artist: '' };
+    let browseId = null;
+    let musicVideoType = null;
+    let duration = null;
+    let title = '';
+    let artist = '';
+    walk(data, node => {
+      if (!browseId && typeof node.browseId === 'string' && node.browseId.startsWith('MPLY')) {
+        browseId = node.browseId;
+      }
+      if (!musicVideoType && node.currentVideoEndpoint?.watchEndpoint?.videoId === videoId) {
+        walk(node.currentVideoEndpoint, sub => {
+          if (typeof sub.musicVideoType === 'string') {
+            musicVideoType = sub.musicVideoType;
+            return true;
+          }
+        });
+      }
+      const panel = node.playlistPanelVideoRenderer;
+      if (panel && panel.videoId === videoId) {
+        if (!title && Array.isArray(panel.title?.runs)) title = panel.title.runs.map(r => r.text).join('').trim();
+        if (!artist && Array.isArray(panel.shortBylineText?.runs)) artist = panel.shortBylineText.runs[0]?.text?.trim() || '';
+        if (!artist && Array.isArray(panel.longBylineText?.runs)) artist = panel.longBylineText.runs[0]?.text?.trim() || '';
+        if (duration == null) {
+          const len = panel.lengthText?.runs?.map(r => r.text).join('') || panel.lengthText?.simpleText;
+          duration = parseLengthText(len);
+        }
+        if (!musicVideoType) {
+          walk(panel, sub => {
+            if (typeof sub.musicVideoType === 'string') {
+              musicVideoType = sub.musicVideoType;
+              return true;
+            }
+          });
+        }
+      }
+    });
+    // Only the current song's type counts; Up next holds other songs' types.
+    const type = musicVideoType || '';
+    const isVideo = /OMV|UGC/.test(type);
+    return { browseId, isVideo, duration, title, artist };
+  }
+
+  function extractPlainLyrics(data) {
+    let text = null;
+    walk(data, node => {
+      const runs = node.musicDescriptionShelfRenderer?.description?.runs;
+      if (Array.isArray(runs) && runs.length) {
+        const joined = runs.map(r => r.text || '').join('');
+        if (joined.trim()) {
+          text = joined;
+          return true;
+        }
+      }
+    });
+    return text;
+  }
+
+  function extractTimedLyrics(data) {
+    let lines = null;
+    walk(data, node => {
+      const list = node.timedLyricsModel?.lyricsData?.timedLyricsData;
+      if (!Array.isArray(list) || !list.length) return;
+      const parsed = [];
+      for (const item of list) {
+        const ms = item?.cueRange?.startTimeMilliseconds;
+        const start = ms == null ? NaN : Number(ms);
+        if (!Number.isFinite(start) || typeof item?.lyricLine !== 'string') return;
+        parsed.push({ t: start / 1000, text: item.lyricLine });
+      }
+      lines = parsed;
+      return true;
+    });
+    return lines;
+  }
+
+  async function waitForDuration(videoId) {
+    const deadline = Date.now() + DURATION_WAIT_MS;
+    while (Date.now() < deadline) {
+      if (target?.videoId && target.videoId !== videoId) return null;
+      if (currentId() === videoId && !adShowing()) {
+        const v = video();
+        if (v && Number.isFinite(v.duration) && v.duration > 0) return v.duration;
+        const d = player()?.getDuration?.();
+        if (Number.isFinite(d) && d > 0) return d;
+      }
+      await new Promise(r => setTimeout(r, 250));
+    }
+    return null;
+  }
+
+  async function fetchYtmLyrics(videoId) {
+    try {
+      const context = window.ytcfg?.get?.('INNERTUBE_CONTEXT');
+      const durationPromise = waitForDuration(videoId);
+      const nextData = context ? await ytmPost('/youtubei/v1/next?prettyPrint=false', { context, videoId }) : null;
+      const info = parseNextResponse(nextData, videoId);
+
+      let ytmPlain = null;
+      let ytmTimed = null;
+      if (context && info.browseId) {
+        const androidContext = {
+          ...context,
+          client: { ...context.client, clientName: 'ANDROID_MUSIC', clientVersion: '7.21.50' }
+        };
+        const [plainData, timedData] = await Promise.all([
+          ytmPost('/youtubei/v1/browse?prettyPrint=false', { context, browseId: info.browseId }),
+          ytmPost('/youtubei/v1/browse?prettyPrint=false', { context: androidContext, browseId: info.browseId })
+        ]);
+        ytmPlain = extractPlainLyrics(plainData);
+        ytmTimed = extractTimedLyrics(timedData);
+      }
+
+      const videoDuration = await durationPromise;
+      const duration = videoDuration ?? info.duration;
+      send({
+        type: 'lyrics-ytm-result',
+        videoId,
+        duration,
+        isVideo: info.isVideo,
+        ytmTimed,
+        ytmPlain,
+        title: info.title,
+        artist: info.artist
+      });
+    } catch {
+      send({
+        type: 'lyrics-ytm-result',
+        videoId,
+        duration: null,
+        isVideo: false,
+        ytmTimed: null,
+        ytmPlain: null,
+        title: '',
+        artist: ''
+      });
+    }
+  }
+
   // ---------- session messages ----------
 
   document.addEventListener(TO_PAGE, event => {
@@ -385,6 +568,8 @@
       const v = video();
       const id = currentId();
       if (id && !adShowing()) intent({ kind: 'seed', song: songMeta(id), playing: v ? !v.paused : false, pos: v?.currentTime || 0 });
+    } else if (message.type === 'lyrics-ytm' && message.videoId) {
+      fetchYtmLyrics(message.videoId);
     }
   });
 

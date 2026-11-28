@@ -11,6 +11,12 @@ let unread = 0;
 let activeTab = 'queue';
 let lastJamCode = null;
 let lastNames = '';
+let lyricsData = null;
+let lyricsNodes = [];
+let activeLyricIndex = -1;
+let lyricsRaf = 0;
+let manualScrollUntil = 0;
+let needsRecenter = false;
 
 function toPage(message) {
   document.dispatchEvent(new CustomEvent(TO_PAGE, { detail: JSON.stringify(message) }));
@@ -21,6 +27,7 @@ function connect() {
   port.onMessage.addListener(message => {
     if (message.type === 'jam') render(message.jam);
     else if (message.type === 'chat') onChat(message.messages, message.live);
+    else if (message.type === 'lyrics') onLyrics(message.lyrics);
     else toPage(message);
   });
   port.onDisconnect.addListener(() => {
@@ -119,6 +126,7 @@ shadow.innerHTML = `
   .panel { flex: 1; min-height: 0; }
   .panel-queue { overflow-y: auto; padding-top: 8px; }
   .panel-chat { display: flex; flex-direction: column; }
+  .panel-lyrics { display: flex; flex-direction: column; }
   .panel[hidden] { display: none; }
 
   ol { list-style: none; margin: 0; padding: 4px 8px 10px; }
@@ -171,6 +179,43 @@ shadow.innerHTML = `
   }
   .chat-send:disabled { opacity: .45; cursor: default; }
 
+  .lyrics-bar {
+    flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 8px 14px; border-bottom: 1px solid var(--line);
+    font-size: 12px; color: var(--muted);
+  }
+  .lyrics-bar[hidden] { display: none; }
+  .lyrics-label { font-weight: 600; }
+  .lyrics-shift { display: inline-flex; align-items: center; gap: 6px; }
+  .lyrics-shift[hidden] { display: none; }
+  .shift-btn {
+    width: 24px; height: 24px; padding: 0; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--ink); color: var(--text);
+    font: inherit; font-size: 14px; font-weight: 700; line-height: 1;
+    display: inline-grid; place-items: center; cursor: pointer;
+  }
+  .shift-btn:hover:not(:disabled) { border-color: var(--me); color: var(--me); }
+  .shift-btn:disabled { opacity: .4; cursor: default; }
+  .shift-val { min-width: 52px; text-align: center; color: var(--text); font-variant-numeric: tabular-nums; }
+  .lyrics-body {
+    position: relative; flex: 1; min-height: 220px; overflow-y: auto;
+    padding: 14px 16px 28px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .lyrics-empty { margin: auto 0; padding: 24px 8px; text-align: center; color: var(--muted); font-size: 13px; }
+  .lyrics-line {
+    font-size: 14px; line-height: 1.45; color: var(--muted); opacity: .65;
+    padding: 3px 8px; border-radius: 8px; overflow-wrap: anywhere;
+    transition: color 220ms ease, opacity 220ms ease, background-color 220ms ease;
+  }
+  .lyrics-line.past { opacity: .45; }
+  .lyrics-line.active { color: var(--text); opacity: 1; font-weight: 600; background: rgba(201,182,255,.12); }
+  .lyrics-line.lyrics-gap { min-height: 10px; padding: 2px 8px; }
+  .lyrics-line.lyrics-gap.active { background: transparent; }
+  .lyrics-line.plain { color: var(--text); opacity: .92; padding: 1px 2px; transition: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .lyrics-line { transition: none; }
+  }
+
   .toasts { display: flex; flex-direction: column; gap: 6px; }
   .toast {
     max-width: 340px; overflow-wrap: anywhere;
@@ -185,6 +230,7 @@ shadow.innerHTML = `
     <div class="tabs" role="tablist" aria-label="Jam sections">
       <button class="tab" role="tab" id="tab-queue" data-tab="queue" aria-selected="true" aria-controls="panel-queue"><span class="tab-label">Queue</span></button>
       <button class="tab" role="tab" id="tab-chat" data-tab="chat" aria-selected="false" aria-controls="panel-chat"><span class="tab-label">Chat</span><span class="tab-badge" hidden></span></button>
+      <button class="tab" role="tab" id="tab-lyrics" data-tab="lyrics" aria-selected="false" aria-controls="panel-lyrics"><span class="tab-label">Lyrics</span></button>
     </div>
     <div class="panel panel-queue" role="tabpanel" id="panel-queue" data-panel="queue" aria-labelledby="tab-queue">
       <ol class="now"></ol>
@@ -197,6 +243,17 @@ shadow.innerHTML = `
         <input class="chat-input" type="text" maxlength="500" placeholder="Message the Jam…" autocomplete="off" aria-label="Chat message">
         <button class="chat-send" type="submit">Send</button>
       </form>
+    </div>
+    <div class="panel panel-lyrics" role="tabpanel" id="panel-lyrics" data-panel="lyrics" aria-labelledby="tab-lyrics" hidden>
+      <div class="lyrics-bar" hidden>
+        <span class="lyrics-label"></span>
+        <span class="lyrics-shift" hidden>
+          <button class="shift-btn shift-minus" type="button" aria-label="Lyrics earlier 0.25 seconds">−</button>
+          <span class="shift-val">0.00 s</span>
+          <button class="shift-btn shift-plus" type="button" aria-label="Lyrics later 0.25 seconds">+</button>
+        </span>
+      </div>
+      <div class="lyrics-body"></div>
     </div>
   </section>
   <button class="pill" aria-expanded="false">
@@ -216,8 +273,18 @@ const chatListEl = $('.chat-list');
 const chatForm = $('.chat-form');
 const chatInput = $('.chat-input');
 const chatSendBtn = $('.chat-send');
+const lyricsPanel = $('.panel-lyrics');
+const lyricsBar = $('.lyrics-bar');
+const lyricsLabel = $('.lyrics-label');
+const lyricsShiftBox = $('.lyrics-shift');
+const shiftMinusBtn = $('.shift-minus');
+const shiftPlusBtn = $('.shift-plus');
+const shiftValEl = $('.shift-val');
+const lyricsBody = $('.lyrics-body');
 
 const chatVisible = () => !card.hidden && activeTab === 'chat';
+const lyricsVisible = () => !wrap.hidden && !card.hidden && activeTab === 'lyrics';
+const reducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 
 function clearUnread() {
   if (!unread) return;
@@ -248,6 +315,7 @@ function selectTab(name) {
     clearUnread();
     scrollChatBottom();
   }
+  syncLyricsLoop();
 }
 
 pill.addEventListener('click', () => {
@@ -257,6 +325,7 @@ pill.addEventListener('click', () => {
     clearUnread();
     scrollChatBottom();
   }
+  syncLyricsLoop();
 });
 
 $('.tabs').addEventListener('click', event => {
@@ -297,6 +366,23 @@ chatForm.addEventListener('submit', event => {
   chatInput.value = '';
   port?.postMessage({ type: 'chat', text });
 });
+
+function sendShift(delta) {
+  if (!jam || jam.status === 'ended' || !lyricsData?.videoId) return;
+  port?.postMessage({ type: 'lyrics-shift', videoId: lyricsData.videoId, delta });
+}
+
+shiftMinusBtn.addEventListener('click', () => sendShift(-0.25));
+shiftPlusBtn.addEventListener('click', () => sendShift(0.25));
+
+function pauseAutoScroll() {
+  manualScrollUntil = Date.now() + 4000;
+  needsRecenter = true;
+}
+
+for (const ev of ['wheel', 'touchstart', 'touchmove', 'pointerdown']) {
+  lyricsBody.addEventListener(ev, pauseAutoScroll, { passive: true });
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -384,6 +470,187 @@ function onChat(messages, live = []) {
   }
 }
 
+function formatShift(value) {
+  const n = Number.isFinite(value) ? value : 0;
+  const sign = n > 0 ? '+' : n < 0 ? '−' : '';
+  return `${sign}${Math.abs(n).toFixed(2)} s`;
+}
+
+function updateShiftControls() {
+  const shift = lyricsData?.shift || 0;
+  const ended = !jam || jam.status === 'ended';
+  lyricsPanel.dataset.shift = String(shift);
+  shiftValEl.textContent = formatShift(shift);
+  shiftMinusBtn.disabled = ended || shift <= -30;
+  shiftPlusBtn.disabled = ended || shift >= 30;
+}
+
+function findActiveLine(lines, lyricTime) {
+  let lo = 0;
+  let hi = lines.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid].t <= lyricTime) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+function centerLyricLine(node, smooth) {
+  if (!node || !lyricsBody.clientHeight) return;
+  const top = node.offsetTop - lyricsBody.clientHeight / 2 + node.clientHeight / 2;
+  const clamped = Math.max(0, Math.min(top, Math.max(0, lyricsBody.scrollHeight - lyricsBody.clientHeight)));
+  lyricsBody.scrollTo({ top: clamped, behavior: smooth && !reducedMotion() ? 'smooth' : 'auto' });
+}
+
+function updateActiveLyric(smooth) {
+  if (!lyricsData || lyricsData.status !== 'ready' || lyricsData.kind !== 'synced' || !lyricsNodes.length) return;
+  const player = document.querySelector('#movie_player');
+  if (player?.classList.contains('ad-showing')) return;
+  const video = player?.querySelector('video') || document.querySelector('video');
+  if (!video || !Number.isFinite(video.currentTime)) return;
+  const lyricTime = video.currentTime - (lyricsData.autoOffset || 0) - (lyricsData.shift || 0);
+  const idx = findActiveLine(lyricsData.lines, lyricTime);
+  const now = Date.now();
+  if (idx !== activeLyricIndex) {
+    activeLyricIndex = idx;
+    for (let i = 0; i < lyricsNodes.length; i++) {
+      lyricsNodes[i].classList.toggle('active', i === idx);
+      lyricsNodes[i].classList.toggle('past', idx >= 0 && i < idx);
+    }
+    if (idx >= 0 && lyricsVisible()) {
+      if (now >= manualScrollUntil) {
+        centerLyricLine(lyricsNodes[idx], smooth);
+        needsRecenter = false;
+      } else {
+        needsRecenter = true;
+      }
+    }
+  } else if (needsRecenter && idx >= 0 && lyricsVisible() && now >= manualScrollUntil) {
+    centerLyricLine(lyricsNodes[idx], true);
+    needsRecenter = false;
+  }
+}
+
+function stopLyricsLoop() {
+  if (!lyricsRaf) return;
+  cancelAnimationFrame(lyricsRaf);
+  lyricsRaf = 0;
+}
+
+function syncLyricsLoop() {
+  const shouldRun = lyricsVisible() && lyricsData?.status === 'ready' && lyricsData.kind === 'synced' && lyricsNodes.length > 0;
+  if (!shouldRun) {
+    stopLyricsLoop();
+    return;
+  }
+  if (lyricsRaf) return;
+  updateActiveLyric(false);
+  if (activeLyricIndex >= 0 && Date.now() >= manualScrollUntil) {
+    centerLyricLine(lyricsNodes[activeLyricIndex], false);
+  }
+  const step = () => {
+    lyricsRaf = 0;
+    if (!lyricsVisible() || lyricsData?.status !== 'ready' || lyricsData.kind !== 'synced' || !lyricsNodes.length) return;
+    updateActiveLyric(true);
+    lyricsRaf = requestAnimationFrame(step);
+  };
+  lyricsRaf = requestAnimationFrame(step);
+}
+
+function onLyrics(next) {
+  const prev = lyricsData;
+  const sameReady = Boolean(
+    prev && next && prev.videoId === next.videoId
+    && prev.status === 'ready' && next.status === 'ready'
+    && prev.kind === next.kind && prev.source === next.source
+    && prev.approximate === next.approximate
+    && prev.lines?.length === next.lines?.length
+  );
+  lyricsData = next || null;
+  if (sameReady) {
+    updateShiftControls();
+    updateActiveLyric(true);
+    return;
+  }
+
+  stopLyricsLoop();
+  lyricsNodes = [];
+  activeLyricIndex = -1;
+  manualScrollUntil = 0;
+  needsRecenter = false;
+
+  if (!lyricsData) {
+    lyricsPanel.dataset.status = 'idle';
+    lyricsPanel.dataset.kind = '';
+    lyricsPanel.dataset.source = '';
+    lyricsPanel.dataset.approximate = 'false';
+    lyricsPanel.dataset.shift = '0';
+    lyricsBar.hidden = true;
+    lyricsLabel.textContent = '';
+    lyricsShiftBox.hidden = true;
+    const empty = el('p', { class: 'lyrics-empty' });
+    empty.textContent = 'No lyrics found';
+    lyricsBody.replaceChildren(empty);
+    return;
+  }
+
+  const isLoading = lyricsData.status === 'loading';
+  lyricsPanel.dataset.status = lyricsData.status || 'ready';
+  lyricsPanel.dataset.kind = isLoading ? 'loading' : (lyricsData.kind || 'none');
+  lyricsPanel.dataset.source = lyricsData.source || '';
+  lyricsPanel.dataset.approximate = String(Boolean(lyricsData.approximate));
+  updateShiftControls();
+
+  if (isLoading) {
+    lyricsBar.hidden = true;
+    lyricsLabel.textContent = '';
+    lyricsShiftBox.hidden = true;
+    const msg = el('p', { class: 'lyrics-empty' });
+    msg.textContent = 'Finding lyrics…';
+    lyricsBody.replaceChildren(msg);
+    return;
+  }
+
+  if (lyricsData.kind === 'none' || !lyricsData.lines?.length) {
+    lyricsBar.hidden = true;
+    lyricsLabel.textContent = '';
+    lyricsShiftBox.hidden = true;
+    const msg = el('p', { class: 'lyrics-empty' });
+    msg.textContent = 'No lyrics found';
+    lyricsBody.replaceChildren(msg);
+    return;
+  }
+
+  const label = lyricsData.kind === 'plain' ? 'Not synced'
+    : lyricsData.approximate ? 'Timing approximate' : '';
+  lyricsLabel.textContent = label;
+  lyricsShiftBox.hidden = !(lyricsData.kind === 'synced' && lyricsData.approximate);
+  lyricsBar.hidden = !label;
+
+  const isPlain = lyricsData.kind === 'plain';
+  lyricsNodes = lyricsData.lines.map((line, i) => {
+    const cls = ['lyrics-line', isPlain ? 'plain' : '', !line.text ? 'lyrics-gap' : ''].filter(Boolean).join(' ');
+    const attrs = { class: cls, 'data-index': String(i) };
+    if (line.t != null) attrs['data-t'] = String(line.t);
+    const node = el('div', attrs);
+    node.textContent = line.text || '';
+    return node;
+  });
+  lyricsBody.replaceChildren(...lyricsNodes);
+  lyricsBody.scrollTop = 0;
+
+  if (lyricsData.kind === 'synced') {
+    updateActiveLyric(false);
+    syncLyricsLoop();
+  }
+}
+
 function songRow(song, { who, mine, actions }) {
   return el('li', { style: `--who: ${mine ? 'var(--me)' : 'var(--them)'}` },
     el('img', { src: song.art || `https://i.ytimg.com/vi/${song.videoId}/mqdefault.jpg`, alt: '' }),
@@ -416,10 +683,16 @@ function render(next) {
   if (!active || jam.code !== lastJamCode) {
     lastJamCode = active ? jam.code : null;
     unread = 0;
-    if (!active) chatMessages = [];
+    if (!active) {
+      chatMessages = [];
+      onLyrics(null);
+    }
     renderBadge();
   }
-  if (!active) return;
+  if (!active) {
+    stopLyricsLoop();
+    return;
+  }
 
   renderFaces();
 
@@ -439,6 +712,8 @@ function render(next) {
   const disabled = jam.status === 'ended';
   chatInput.disabled = disabled;
   chatSendBtn.disabled = disabled;
+  updateShiftControls();
+  syncLyricsLoop();
 
   const np = jam.nowPlaying;
   $('.now').replaceChildren(...(np?.videoId ? [songRow(np, { who: null })] : []));

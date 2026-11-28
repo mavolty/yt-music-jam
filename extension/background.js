@@ -11,6 +11,7 @@
 // receives a target to converge to; it never echoes what it is told.
 
 import { RELAY } from './config.js';
+import { cleanTitle, mainArtist, parseLrc, chooseLyrics } from './lyrics.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const SONG_LEAD = 700;
@@ -21,10 +22,21 @@ const CHAT_KEEP = 200;
 const CHAT_MAX_LEN = 500;
 const CHAT_CHUNK_BYTES = 28000;
 const CHAT_AGE_MAX = 13 * 60 * 60 * 1000; // a Jam lasts at most 12 h
+const LYRICS_CACHE_MAX = 30;
+const LYRICS_SHIFT_MAX = 30;
+const LYRICS_TITLE_WAIT = 3000;
+const LRCLIB_TIMEOUT = 6000;
+const YTM_LYRICS_TIMEOUT = 15000;
+const LRCLIB_CLIENT = 'YT Music Jam (https://github.com/mavolty/yt-music-jam)';
 
 let session = null; // { code, role, peer, name, key, roomId }
 let state = emptyState();
 let chat = new Map(); // id -> { id, by, name, text, at }
+const lyricsCache = new Map(); // videoId -> LyricsResult
+const lyricsInFlight = new Map(); // videoId -> Promise
+const ytmWaiters = new Map(); // videoId -> Set<resolve>
+let titleWaiter = null; // { videoId, resolve, timer }
+let activeLyricsId = null;
 let lamport = 0;
 let ws = null;
 let wsGeneration = 0;
@@ -37,7 +49,7 @@ let pingTimer = null;
 let port = null;
 
 function emptyState() {
-  return { play: null, items: {}, gone: {}, names: {} };
+  return { play: null, items: {}, gone: {}, names: {}, lyricsShift: null };
 }
 
 const serverNow = () => Date.now() + clock.offset;
@@ -78,16 +90,31 @@ async function open(text) {
 // ---------- state ----------
 
 const newer = (a, b) => !b || a.v > b.v || (a.v === b.v && a.by > b.by);
+const clampShift = value => Math.round(Math.max(-LYRICS_SHIFT_MAX, Math.min(LYRICS_SHIFT_MAX, value)) * 100) / 100;
+
+function validShift(s) {
+  return Boolean(
+    s && typeof s === 'object'
+    && typeof s.videoId === 'string' && s.videoId.length > 0
+    && typeof s.value === 'number' && Number.isFinite(s.value)
+    && typeof s.v === 'number' && Number.isFinite(s.v)
+    && typeof s.by === 'string' && s.by.length > 0
+  );
+}
 
 function merge(incoming) {
-  const before = state.play;
+  const beforePlay = state.play;
+  const beforeShift = state.lyricsShift;
   if (incoming.play && newer(incoming.play, state.play)) state.play = incoming.play;
+  if (incoming.lyricsShift && validShift(incoming.lyricsShift) && newer(incoming.lyricsShift, state.lyricsShift)) {
+    state.lyricsShift = { ...incoming.lyricsShift, value: clampShift(incoming.lyricsShift.value) };
+  }
   for (const [id, item] of Object.entries(incoming.items || {})) state.items[id] ||= item;
   Object.assign(state.gone, incoming.gone);
   Object.assign(state.names, incoming.names);
   for (const id of Object.keys(state.gone)) delete state.items[id];
-  lamport = Math.max(lamport, state.play?.v || 0);
-  return state.play !== before;
+  lamport = Math.max(lamport, state.play?.v || 0, state.lyricsShift?.v || 0);
+  return { playChanged: state.play !== beforePlay, shiftChanged: state.lyricsShift !== beforeShift };
 }
 
 const queue = () => Object.values(state.items).sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : 1));
@@ -105,7 +132,10 @@ function setPlay(changes) {
 }
 
 function commit(playChanged) {
-  if (playChanged) pushTarget();
+  if (playChanged) {
+    pushTarget();
+    syncLyrics();
+  }
   pushQueue();
   persist();
   broadcast();
@@ -335,8 +365,13 @@ function receive(message) {
     return;
   }
   if (message.t === 'state') {
-    const playChanged = merge(message.state);
-    if (playChanged) pushTarget();
+    const { playChanged, shiftChanged } = merge(message.state);
+    if (playChanged) {
+      pushTarget();
+      syncLyrics();
+    } else if (shiftChanged) {
+      pushLyrics();
+    }
     pushQueue();
     persist();
     notify();
@@ -390,6 +425,206 @@ function onPong({ c, s }) {
   if (changed) pushTarget();
 }
 
+// ---------- lyrics ----------
+
+function currentShift(videoId) {
+  return state.lyricsShift && state.lyricsShift.videoId === videoId ? clampShift(state.lyricsShift.value) : 0;
+}
+
+function setLyricsShift(videoId, delta) {
+  if (!session || status === 'ended' || !state.play?.videoId) return;
+  if (videoId && videoId !== state.play.videoId) return;
+  if (typeof delta !== 'number' || !Number.isFinite(delta)) return;
+  const id = state.play.videoId;
+  lamport += 1;
+  state.lyricsShift = { videoId: id, value: clampShift(currentShift(id) + delta), v: lamport, by: session.peer };
+  pushLyrics();
+  persist();
+  broadcast();
+}
+
+function cacheLyrics(videoId, result) {
+  lyricsCache.delete(videoId);
+  lyricsCache.set(videoId, result);
+  while (lyricsCache.size > LYRICS_CACHE_MAX) {
+    lyricsCache.delete(lyricsCache.keys().next().value);
+  }
+}
+
+function pushLyrics() {
+  if (!session || status === 'ended' || !state.play?.videoId) {
+    sendPage({ type: 'lyrics', lyrics: null });
+    return;
+  }
+  const videoId = state.play.videoId;
+  const shift = currentShift(videoId);
+  const cached = lyricsCache.get(videoId);
+  if (cached) {
+    sendPage({ type: 'lyrics', lyrics: { videoId, status: 'ready', ...cached, shift } });
+  } else {
+    sendPage({
+      type: 'lyrics',
+      lyrics: { videoId, status: 'loading', kind: 'none', lines: [], source: null, approximate: false, autoOffset: 0, shift }
+    });
+  }
+}
+
+function clearTitleWaiter() {
+  if (!titleWaiter) return;
+  clearTimeout(titleWaiter.timer);
+  titleWaiter.resolve(false);
+  titleWaiter = null;
+}
+
+function waitForTitle(videoId) {
+  if (state.play?.videoId === videoId && state.play.title) return Promise.resolve(true);
+  clearTitleWaiter();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      if (titleWaiter?.videoId === videoId) titleWaiter = null;
+      resolve(state.play?.videoId === videoId);
+    }, LYRICS_TITLE_WAIT);
+    titleWaiter = { videoId, resolve, timer };
+  });
+}
+
+function requestYtmLyrics(videoId) {
+  if (!port) return Promise.resolve(null);
+  return new Promise(resolve => {
+    let set = ytmWaiters.get(videoId);
+    if (!set) {
+      set = new Set();
+      ytmWaiters.set(videoId, set);
+    }
+    const done = value => {
+      clearTimeout(timer);
+      set.delete(done);
+      if (!set.size) ytmWaiters.delete(videoId);
+      resolve(value);
+    };
+    const timer = setTimeout(() => done(null), YTM_LYRICS_TIMEOUT);
+    set.add(done);
+    sendPage({ type: 'lyrics-ytm', videoId });
+  });
+}
+
+function resolveYtmLyrics(message) {
+  const set = ytmWaiters.get(message.videoId);
+  if (!set) return;
+  for (const done of [...set]) done(message);
+}
+
+async function fetchLrcUrl(url) {
+  try {
+    const res = await fetch(url, {
+      headers: { 'Lrclib-Client': LRCLIB_CLIENT },
+      signal: AbortSignal.timeout(LRCLIB_TIMEOUT)
+    });
+    if (res.status === 429) return { rateLimited: true, items: [] };
+    if (!res.ok) return { rateLimited: false, items: [] };
+    const data = await res.json();
+    const items = Array.isArray(data) ? data : data && typeof data === 'object' ? [data] : [];
+    return { rateLimited: false, items };
+  } catch {
+    return { rateLimited: false, items: [] };
+  }
+}
+
+function hasExactLrc(records, duration) {
+  if (!Number.isFinite(duration) || duration <= 0) return false;
+  return records.some(rec =>
+    rec && !rec.instrumental && typeof rec.syncedLyrics === 'string'
+    && Number.isFinite(rec.duration) && Math.abs(rec.duration - duration) <= 2
+    && parseLrc(rec.syncedLyrics).some(l => l.text.length > 0)
+  );
+}
+
+async function fetchLrclib(title, artist, duration) {
+  const clean = cleanTitle(title);
+  const main = mainArtist(artist);
+  if (!clean) return { records: [], complete: true };
+  const urls = [];
+  if (main && Number.isFinite(duration) && duration > 0) {
+    urls.push(`https://lrclib.net/api/get?track_name=${encodeURIComponent(clean)}&artist_name=${encodeURIComponent(main)}&duration=${Math.round(duration)}`);
+  }
+  if (main) {
+    urls.push(`https://lrclib.net/api/search?track_name=${encodeURIComponent(clean)}&artist_name=${encodeURIComponent(main)}`);
+    urls.push(`https://lrclib.net/api/search?q=${encodeURIComponent(`${clean} ${main}`)}`);
+  }
+  urls.push(`https://lrclib.net/api/search?q=${encodeURIComponent(clean)}`);
+
+  const seen = new Set();
+  const records = [];
+  for (const url of urls) {
+    const { rateLimited, items } = await fetchLrcUrl(url);
+    for (const item of items) {
+      const key = item?.id ?? JSON.stringify(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      records.push(item);
+    }
+    if (rateLimited) return { records, complete: false };
+    if (hasExactLrc(records, duration)) break;
+  }
+  return { records, complete: true };
+}
+
+async function lookupLyrics(videoId) {
+  const stillHere = await waitForTitle(videoId);
+  if (!stillHere || !session || status === 'ended' || state.play?.videoId !== videoId) return;
+  if (!port) return;
+  const ytm = await requestYtmLyrics(videoId);
+  if (!session || status === 'ended') return;
+  const play = state.play?.videoId === videoId ? state.play : null;
+  const title = play?.title || ytm?.title || '';
+  const artist = play?.artist || ytm?.artist || '';
+  const duration = Number.isFinite(ytm?.duration) && ytm.duration > 0 ? ytm.duration : null;
+  const { records: lrclib, complete } = await fetchLrclib(title, artist, duration);
+  const result = chooseLyrics({
+    duration,
+    isVideo: Boolean(ytm?.isVideo),
+    lrclib,
+    ytmTimed: ytm?.ytmTimed || null,
+    ytmPlain: ytm?.ytmPlain || null
+  });
+  const current = session && status !== 'ended' && state.play?.videoId === videoId;
+  // Cache only answers; when every source failed (offline, no tab), show
+  // the miss now and try again next time the song comes up.
+  // A rate-limited LRCLIB answer may be missing the right record.
+  if (complete && (ytm || lrclib.length)) cacheLyrics(videoId, result);
+  if (current && lyricsCache.has(videoId)) pushLyrics();
+  else if (current) sendPage({ type: 'lyrics', lyrics: { videoId, status: 'ready', ...result, shift: currentShift(videoId) } });
+}
+
+function syncLyrics() {
+  if (!session || status === 'ended' || !state.play?.videoId) {
+    activeLyricsId = null;
+    clearTitleWaiter();
+    sendPage({ type: 'lyrics', lyrics: null });
+    return;
+  }
+  const videoId = state.play.videoId;
+  if (titleWaiter?.videoId === videoId && state.play.title) {
+    const waiter = titleWaiter;
+    titleWaiter = null;
+    clearTimeout(waiter.timer);
+    waiter.resolve(true);
+  }
+  if (videoId !== activeLyricsId) {
+    activeLyricsId = videoId;
+    pushLyrics();
+  }
+  if (lyricsCache.has(videoId)) {
+    cacheLyrics(videoId, lyricsCache.get(videoId));
+    return;
+  }
+  if (!port || lyricsInFlight.has(videoId)) return;
+  const job = lookupLyrics(videoId).finally(() => {
+    lyricsInFlight.delete(videoId);
+  });
+  lyricsInFlight.set(videoId, job);
+}
+
 // ---------- page ----------
 
 function sendPage(message) {
@@ -430,10 +665,14 @@ chrome.runtime.onConnect.addListener(newPort => {
     if (newPort !== port) return;
     if (message.type === 'intent') handleIntent(message.intent);
     if (message.type === 'chat') sendChat(message.text);
+    if (message.type === 'lyrics-ytm-result') resolveYtmLyrics(message);
+    if (message.type === 'lyrics-shift') setLyricsShift(message.videoId, message.delta);
     if (message.type === 'hello') {
       pushTarget();
       pushQueue();
       pushChat();
+      pushLyrics();
+      syncLyrics();
     }
   });
   newPort.onDisconnect.addListener(() => {
@@ -466,6 +705,7 @@ async function begin(code, role, name) {
   pushTarget();
   pushQueue();
   pushChat();
+  syncLyrics();
   persist();
 }
 
@@ -477,9 +717,12 @@ function end(reason) {
   ws = null;
   clearInterval(pingTimer);
   chat = new Map();
+  activeLyricsId = null;
+  clearTitleWaiter();
   sendPage({ type: 'target', play: null, role: null });
   pushQueue();
   pushChat();
+  pushLyrics();
   notify();
   chrome.storage.session.remove(['jam', 'jamChat']);
 }
@@ -491,10 +734,13 @@ async function leave(announce = true) {
   session = null;
   state = emptyState();
   chat = new Map();
+  activeLyricsId = null;
+  clearTitleWaiter();
   status = 'idle';
   peers = [];
   pushQueue();
   pushChat();
+  pushLyrics();
   notify();
   await chrome.storage.session.remove(['jam', 'jamChat']);
 }
@@ -518,6 +764,7 @@ async function restore() {
   pushTarget();
   pushQueue();
   pushChat();
+  syncLyrics();
 }
 
 function snapshot() {
@@ -539,7 +786,7 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message.type === 'start') await begin(makeCode(), 'host', message.name);
     if (message.type === 'join') await begin(message.code.toUpperCase().replace(/[^A-Z0-9]/g, ''), 'guest', message.name);
     if (message.type === 'leave') await leave();
-    if (message.type === 'dismiss') { status = 'idle'; endedReason = ''; session = null; state = emptyState(); chat = new Map(); pushChat(); }
+    if (message.type === 'dismiss') { status = 'idle'; endedReason = ''; session = null; state = emptyState(); chat = new Map(); activeLyricsId = null; clearTitleWaiter(); pushChat(); pushLyrics(); }
     reply(snapshot());
   })();
   return true;
