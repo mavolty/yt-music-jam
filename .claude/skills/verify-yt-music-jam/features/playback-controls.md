@@ -8,13 +8,14 @@ Anyone in the Jam controls playback for everyone with YouTube Music's own contro
 - `ctl-play` Play/space from one side resumes all, in sync.
 - `ctl-seek-bar` Clicking the progress bar moves everyone to that point.
 - `ctl-seek-key` Shift+→ / Shift+← / `l` jumps everyone by 10 s.
+- `ctl-seek-btn` The miniplayer's "Rewind 10 seconds" / "Fast forward 30 seconds" buttons move everyone −10 s / +30 s, never past the song's end. YouTube Music hides them at the default 1280 px width.
 - `ctl-next` Next plays the head of the Jam queue, or the Host's autoplay pick when the queue is empty, for everyone.
-- `ctl-prev` Previous after 3 s restarts the song for everyone; within the first 3 s it goes back to the previous song in the Jam history.
+- `ctl-prev` Previous after 3 s restarts the song for everyone; within the first 3 s it goes back to the previous song in the Jam history, and pressing it again walks further back. With no history it restarts the song.
 - `ctl-sync` After any of the above, `drift` median stays under 50 ms.
 
 ## How to get to it (user POV)
 
-- Player bar buttons. Two layouts exist: classic (prev/play/next at the left) and miniplayer (shuffle, prev, play, next, repeat centered, progress line on top).
+- Player bar buttons. Two layouts exist: classic (prev/play/next at the left) and miniplayer (shuffle, prev, play, next, repeat centered, progress line on top; seek −10/+30 buttons appear on wider windows).
 - Keyboard on the page: space or `;` play/pause, `j`/Shift+N next, `k`/Shift+P previous, Shift+←/→ and `l` seek.
 - OS media keys / media session controls.
 

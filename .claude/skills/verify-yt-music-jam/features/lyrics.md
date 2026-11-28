@@ -24,7 +24,7 @@ Preconditions: a live Jam from `start-join.md` with A playing `dQw4w9WgXcQ`, B j
 - **Indonesian fallback.** `$J pick --who B --query "Tak Ingin Usai Keisya Levronka"`. Wait for loading to finish and check `$J lyrics --who A` and `$J lyrics --who B` report the loaded `kind` and `source`.
 - **Instrumental.** `$J pick --who A --query "lofi hip hop instrumental"`. Confirm `kind: "none"` and `label: "No lyrics found"` with no errors in `console-A.log`.
 - **Approximate shift.** LRCLIB almost always has a recording of the right length (even the 13-minute "Thriller" short film), so start the run with `$J up --lrclib-skew 1000`, which adds 1000 s to every LRCLIB duration. Both report `approximate: true` and `label: "Timing approximate"`. `$J lyrics-shift --who A --delta 0.25` twice → within 3 s `$J lyrics --who B` shows `shift: 0.5`; `$J lyrics-shift --who B --delta -0.25` → both `0.25`. After Next, both show `shift: 0`.
-- **Not found and plain.** "No lyrics found" for an instrumental is covered above. Plain-lyrics fallbacks and the selection order are proved offline by `node .claude/skills/verify-yt-music-jam/scripts/lyrics-check.mjs` (12 cases).
+- **Not found and plain.** "No lyrics found" for an instrumental is covered above. Plain-lyrics fallbacks and the selection order are proved offline by `node .claude/skills/verify-yt-music-jam/scripts/lyrics-check.mjs` (14 cases).
 - **Proof.** `$J shot --who A --name lyrics-panel-A` and `$J shot --who B --name lyrics-panel-B` with both Lyrics tabs open.
 
 ## Gotchas

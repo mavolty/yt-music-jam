@@ -25,11 +25,13 @@ Preconditions: baseline; A playing `dQw4w9WgXcQ` (`$J eval --who A --js "documen
 - **Join.** `$J join --code <code> --name Sari`. Output `partners` is `["Ruth"]`; `$J status --who A` shows `partners` `["Sari"]`.
 - **Adopt.** Wait 5 s, `$J probe`. B's `videoId` equals A's, both `paused: false`, panel label `Jamming with …` on both. `$J drift` median under 50 ms.
 - **Bad code.** On a fresh pair, `$J join --code ZZZZZZ`. Status `ended` with `endedReason` `missing`.
-- **End.** `$J leave --who A`. Within 5 s `$J status --who B` is `ended` with `endedReason` `ended`, and B's panel is gone (`panel.visible` false) or reads "Jam ended".
+- **Guest leave.** On a fresh Jam, `$J leave --who B`. B's status is `idle`; `$J status --who A` stays `live` with `partners` `[]`.
+- **End.** `$J leave --who A`. Within 5 s `$J status --who B` is `ended` with `endedReason` `ended`, and B's panel stays visible with label "Jam ended" and "Playback is yours again" until B presses Done in the popup.
 - **Proof.** `$J shot --who A --name join-popup-A --popup true`, `$J shot --who B --name join-page-B`.
 
 ## Gotchas
 
 - The popup is opened as a tab (`chrome-extension://<id>/popup.html`), not the toolbar bubble; behavior is the same.
-- `start` on A replaces any Jam A was in. Running `start` twice in one run gives a new code each time.
+- `start` and `join` first bring the popup back to its idle view like a user would: Done on the ended view, Leave / End Jam on the live view. So `start` on a Host that is in a Jam ends that Jam for everyone, and each `start` gives a new code.
 - A Jam ends 30 s after the Host disconnects, not instantly; closing A's page is not the same as "End Jam for everyone".
+- The relay also refuses `expired` (12 h limit), `taken` and `full` (9th person); the popup shows a sentence for each. They are not reachable in a normal run; report them as not driven.

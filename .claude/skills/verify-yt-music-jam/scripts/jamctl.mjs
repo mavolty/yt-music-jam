@@ -247,6 +247,21 @@ async function daemon() {
     return p.popup;
   }
 
+  // The popup only offers Start/Join from its idle view. Get there the way a
+  // user would: "Done" on the ended view, "Leave"/"End Jam" on the live one.
+  async function idlePopup(p) {
+    const page = await popup(p);
+    await page.reload();
+    for (let i = 0; i < 3; i++) {
+      if (await page.locator('[data-view="idle"]').isVisible()) return page;
+      if (await page.locator('[data-view="ended"]').isVisible()) await page.click('#dismiss');
+      else if (await page.locator('[data-view="live"]').isVisible()) await page.click('#leave');
+      await sleep(500);
+    }
+    await page.locator('[data-view="idle"]').waitFor({ timeout: 5000 });
+    return page;
+  }
+
   async function popupStatus(p) {
     const page = await popup(p);
     return page.evaluate(() => chrome.runtime.sendMessage({ type: 'status' }));
@@ -290,14 +305,14 @@ async function daemon() {
     probe: async ({ who }) => (who ? probe(profiles[who]) : Object.fromEntries(await Promise.all(Object.values(profiles).map(async p => [p.label, await probe(p)])))),
     async load({ who, videoId }) { await navigate(profiles[who].page, { watchEndpoint: { videoId: videoId || SONG } }); return { loading: videoId || SONG }; },
     async start({ name }) {
-      const page = await popup(profiles.A);
+      const page = await idlePopup(profiles.A);
       await page.fill('#name', name || 'Ruth');
       await page.click('#start');
       await page.waitForSelector('#bigcode span');
       return { code: (await page.locator('#bigcode').innerText()).replace(/\s/g, ''), status: await popupStatus(profiles.A) };
     },
     async join({ who = 'B', name, code }) {
-      const page = await popup(profiles[who]);
+      const page = await idlePopup(profiles[who]);
       await page.fill('#name', name || 'Sari');
       await page.fill('#code', code);
       await page.click('#join button');
@@ -420,6 +435,14 @@ async function daemon() {
       await row.locator('.acts button').nth(action === 'remove' ? 1 : 0).click({ timeout: 5000 });
       return { [action === 'remove' ? 'removed' : 'playing']: title };
     },
+    // A real key press on an element inside the Jam panel (focuses it first).
+    async panelKey({ who, target, key }) {
+      const selector = { input: '.chat-input', send: '.chat-send', 'tab-queue': '#tab-queue', 'tab-chat': '#tab-chat', 'tab-lyrics': '#tab-lyrics' }[target];
+      if (!selector) throw new Error('target must be input, send, tab-queue, tab-chat or tab-lyrics');
+      await commands.panel({ who, open: true });
+      await profiles[who].page.locator(`#ytm-jam-root ${selector}`).press(key);
+      return { pressed: key, on: target };
+    },
     async shot({ who, name, popup: ofPopup }) {
       const p = profiles[who];
       const path = join(run.evidence, `${name || `${who}-${Date.now()}`}.png`);
@@ -492,6 +515,7 @@ const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest
   lyrics --who A|B                                   Lyrics tab state without changing the open tab
   lyrics-shift --who A|B --delta 0.25|-0.25          open Lyrics tab and click + or − with a real click
   queue-act --who A|B --index 0 --action play|remove   click a queued row's ▶ or ✕ in the Jam panel
+  panel-key --who A|B --target input|send|tab-queue|tab-chat|tab-lyrics --key " "   real key press on a panel element
   shot --who A|B --name label [--popup true]   screenshot into the evidence dir
   eval --who A|B --js "<expression>"           evaluate in the YTM page (read-only checks)
   drift [--samples 20]             A/B position difference while both play the same song`;

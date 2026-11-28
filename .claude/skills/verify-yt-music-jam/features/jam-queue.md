@@ -21,7 +21,7 @@
 
 Preconditions: a live Jam from `start-join.md`.
 
-- **Add.** `$J queue-add --who B --query "a-ha take on me"` → `{ queued: <id> }`. Within 5 s `$J panel --who A --open true` lists one queue item; same on B.
+- **Add.** `$J queue-add --who B --query "a-ha take on me"` → `{ queued: <id> }`. Within 5 s `$J panel --who A --open true` lists one queue item; same on B. `panel` returns titles only; read the "added" label with `$J eval --who A --js "document.querySelector('#ytm-jam-root').shadowRoot.querySelector('.queue li .a b').textContent"` → `Sari added` (and `you added` on B).
 - **Play next.** `$J queue-add --who A --query "abba gimme gimme gimme" --next true`. Panels list it first.
 - **Advance.** `$J click --who A --control next`. Within 10 s both `videoId` equal the first queued id; 5 s later still; panel queue shrank by one.
 - **Jump.** Queue two songs, then `$J queue-act --who B --index 1 --action play`. Both `videoId` switch to that song within 10 s and the panel no longer lists it.
@@ -33,3 +33,4 @@ Preconditions: a live Jam from `start-join.md`.
 - `queue-add` navigates the profile to a search page; the Jam keeps playing in the player bar.
 - Search results change over time; trust the returned `queued` id, not the query text.
 - The ⋮ menu only appears on hover; jamctl hovers first.
+- `queue-add` always picks a single song from a songs-filtered search, so `q-not-single` (album or playlist rows) has no jamctl command; report it as not driven unless done by hand with `HEADED=1`.

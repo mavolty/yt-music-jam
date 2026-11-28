@@ -54,6 +54,7 @@ Every command prints JSON. `--who A|B` picks the profile. A is the Host by conve
 | Read Chat tab + unread badge | `$J chat-read --who B` |
 | Read Lyrics tab (without switching tabs) | `$J lyrics --who A` |
 | Nudge approximate lyrics timing (−/+ 0.25 s) | `$J lyrics-shift --who A --delta 0.25\|-0.25` |
+| Key press on a panel element (chat input, Send, a tab) | `$J panel-key --who B --target send --key " "` |
 | ▶ / ✕ on a queued song in the panel | `$J queue-act --who B --index 0 --action play\|remove` |
 | Position difference A vs B | `$J drift --samples 20` |
 | Popup status / leave / end | `$J status --who B`, `$J leave --who A` |
