@@ -40,6 +40,20 @@
   const log = (...args) => console.debug('[jam]', ...args);
   const active = () => Boolean(target?.videoId);
   const inPath = (event, selector) => event.composedPath().some(node => node instanceof Element && node.matches(selector));
+  const findInPath = (event, selector) => event.composedPath().find(node => node instanceof Element && node.matches(selector));
+
+  // YouTube Music ships two player bars (an A/B test): the classic
+  // ytmusic-player-bar and the newer ytmusic-miniplayer, whose controls also
+  // appear at the top of the expanded player page. Both must be captured, or
+  // a click there goes straight to YTM and the Jam snaps it back.
+  const CONTROL = {
+    play: 'ytmusic-player-bar #play-pause-button, .ytmusicPlayerControlsPlayPauseButton',
+    next: 'ytmusic-player-bar .next-button, .ytmusicPlayerControlsNextButton',
+    prev: 'ytmusic-player-bar .previous-button, .ytmusicPlayerControlsPreviousButton',
+    back: '.ytmusicPlayerControlsSeekBackwardButton',
+    forward: '.ytmusicPlayerControlsSeekForwardButton',
+    progress: 'ytmusic-player-bar #progress-bar, input.ytMusicMiniPlayerProgressBar'
+  };
 
   // ---------- YTM adapter ----------
 
@@ -210,6 +224,14 @@
     event.stopImmediatePropagation();
   }
 
+  // Keeps seeks inside the song; a target past the end makes reconcile
+  // re-seek on every tick while paused.
+  function seekBy(delta) {
+    const dur = video()?.duration;
+    const end = Number.isFinite(dur) && dur > 1 ? dur - 1 : Infinity;
+    intent({ kind: 'seek', pos: Math.min(end, Math.max(0, expectedPos() + delta)) });
+  }
+
   function togglePlay() {
     const pos = video()?.currentTime;
     intent({ kind: target.playing ? 'pause' : 'play', pos });
@@ -217,22 +239,34 @@
 
   addEventListener('click', event => {
     if (!active() || !event.isTrusted) return;
-    if (inPath(event, 'ytmusic-player-bar #play-pause-button')) {
+    if (inPath(event, CONTROL.play)) {
       block(event);
       togglePlay();
-    } else if (inPath(event, 'ytmusic-player-bar .next-button')) {
+    } else if (inPath(event, CONTROL.next)) {
       block(event);
       intent({ kind: 'next' });
-    } else if (inPath(event, 'ytmusic-player-bar .previous-button')) {
+    } else if (inPath(event, CONTROL.prev)) {
       block(event);
       intent({ kind: 'prev' });
+    } else if (inPath(event, CONTROL.back)) {
+      block(event);
+      seekBy(-10);
+    } else if (inPath(event, CONTROL.forward)) {
+      block(event);
+      seekBy(30);
     }
   }, true);
 
   addEventListener('keydown', event => {
     if (!active() || !event.isTrusted || event.ctrlKey || event.metaKey || event.altKey) return;
-    const origin = event.composedPath()[0];
-    if (origin instanceof HTMLElement && (origin.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(origin.tagName))) return;
+    const path = event.composedPath();
+    if (path.some(node => node.id === 'ytm-jam-root')) return; // typing in the Jam panel
+    const origin = path[0];
+    // The miniplayer's progress bar is a native <input> that keeps focus
+    // after a click; shortcuts must still work there.
+    const typing = origin instanceof HTMLElement && !origin.matches(CONTROL.progress)
+      && (origin.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(origin.tagName));
+    if (typing) return;
     const { key, shiftKey } = event;
     if (key === ' ' || key === ';') {
       block(event);
@@ -245,22 +279,24 @@
       intent({ kind: 'prev' });
     } else if (key === 'l' || (shiftKey && (key === 'ArrowRight' || key === 'ArrowLeft'))) {
       block(event);
-      intent({ kind: 'seek', pos: Math.max(0, expectedPos() + (key === 'ArrowLeft' ? -10 : 10)) });
+      seekBy(key === 'ArrowLeft' ? -10 : 10);
     }
   }, true);
 
   // Progress bar: YTM seeks live while dragging; `change` fires only for the
   // user's final value, and that becomes the Jam's position.
   addEventListener('pointerdown', event => {
-    if (active() && event.isTrusted && inPath(event, 'ytmusic-player-bar #progress-bar')) scrubbing = true;
+    if (active() && event.isTrusted && inPath(event, CONTROL.progress)) scrubbing = true;
   }, true);
   addEventListener('pointerup', () => scrubbing && setTimeout(() => { scrubbing = false; }, 400), true);
   addEventListener('change', event => {
-    const slider = active() && event.composedPath().find(node => node instanceof Element && node.matches('ytmusic-player-bar #progress-bar'));
+    const slider = active() && findInPath(event, CONTROL.progress);
     if (!slider) return;
     scrubbing = false;
-    // The slider holds the chosen second; the video may not have seeked yet.
-    if (Number.isFinite(slider.value)) intent({ kind: 'seek', pos: slider.value });
+    // The slider holds the chosen second (a string on the miniplayer's
+    // <input>); the video may not have seeked yet.
+    const pos = slider.value === '' ? NaN : Number(slider.value);
+    if (Number.isFinite(pos)) intent({ kind: 'seek', pos });
   }, true);
 
   // Media keys and OS controls. YTM re-registers handlers constantly, so the
@@ -274,8 +310,8 @@
       nexttrack: () => intent({ kind: 'next' }),
       previoustrack: () => intent({ kind: 'prev' }),
       seekto: details => intent({ kind: 'seek', pos: details.seekTime }),
-      seekforward: () => intent({ kind: 'seek', pos: expectedPos() + 10 }),
-      seekbackward: () => intent({ kind: 'seek', pos: Math.max(0, expectedPos() - 10) })
+      seekforward: () => seekBy(10),
+      seekbackward: () => seekBy(-10)
     };
     mediaSession.setActionHandler = (action, handler) => {
       if (!routes[action] || !handler) return original(action, handler);
