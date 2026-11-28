@@ -12,6 +12,7 @@
 
 import { RELAY } from './config.js';
 import { cleanTitle, mainArtist, parseLrc, chooseLyrics } from './lyrics.js';
+import { checkForUpdate } from './updater.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const SONG_LEAD = 700;
@@ -781,7 +782,59 @@ function notify() {
   chrome.runtime.sendMessage({ type: 'status', status: snapshot() }).catch(() => {});
 }
 
+// ---------- self-update ----------
+
+const UPDATE_EVERY_MIN = 6 * 60;
+
+const showBadge = update => Promise.all([
+  chrome.action.setBadgeText({ text: update?.state === 'available' ? '↑' : '' }),
+  chrome.action.setBadgeBackgroundColor({ color: '#c9b6ff' })
+]);
+
+// Stores { state: 'current' | 'available', count, checkedAt, error? } for the
+// popup and shows an arrow on the toolbar icon when a version is waiting. A
+// failed check keeps the last answer, so a known update does not disappear.
+async function refreshUpdate() {
+  const { update: last } = await chrome.storage.local.get('update');
+  let update;
+  try {
+    const { state, changed, checkedAt } = await checkForUpdate();
+    update = { state, count: changed.length, checkedAt };
+  } catch (error) {
+    update = { ...(last || { state: 'current', count: 0 }), error: error.message, checkedAt: Date.now() };
+  }
+  await chrome.storage.local.set({ update });
+  await showBadge(update);
+  return update;
+}
+
+// Chrome forgets badge text when it restarts.
+chrome.storage.local.get('update').then(({ update }) => showBadge(update));
+
+// The service worker starts often; creating the alarm again would restart
+// its clock each time, so create it only once.
+chrome.alarms.get('update-check').then(alarm => alarm || chrome.alarms.create('update-check', { delayInMinutes: 1, periodInMinutes: UPDATE_EVERY_MIN }));
+chrome.alarms.onAlarm.addListener(alarm => alarm.name === 'update-check' && refreshUpdate());
+
+// After an update or reload the content scripts in open YouTube Music tabs
+// are cut off from the new extension; reloading the tabs brings new ones in.
+chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+  if (reason !== 'update') return;
+  for (const tab of await chrome.tabs.query({ url: 'https://music.youtube.com/*' })) chrome.tabs.reload(tab.id);
+  refreshUpdate();
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+  if (message.type === 'check-update') {
+    refreshUpdate().then(reply);
+    return true;
+  }
+  if (message.type === 'reload-after-update') {
+    // Leave properly first: a Host that just vanished would strand Guests
+    // for the relay's 30 s grace instead of ending the Jam at once.
+    leave().finally(() => chrome.runtime.reload());
+    return false;
+  }
   (async () => {
     if (message.type === 'start') await begin(makeCode(), 'host', message.name);
     if (message.type === 'join') await begin(message.code.toUpperCase().replace(/[^A-Z0-9]/g, ''), 'guest', message.name);

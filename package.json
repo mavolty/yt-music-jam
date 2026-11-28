@@ -8,7 +8,7 @@
     "relay": "wrangler dev --local --port 8797",
     "deploy": "wrangler deploy",
     "e2e": "node e2e/run.mjs",
-    "pack": "cd extension && zip -qr ../yt-music-jam.zip ."
+    "pack": "zip -qr yt-music-jam.zip extension"
   },
   "devDependencies": {
     "playwright": "1.64.0",

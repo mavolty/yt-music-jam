@@ -1,0 +1,3 @@
+# Keep LF everywhere so the extension's files hash the same as on GitHub
+# (the self-update compares git blob hashes).
+extension/** text=auto eol=lf

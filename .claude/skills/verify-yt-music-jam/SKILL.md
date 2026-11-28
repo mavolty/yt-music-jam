@@ -85,5 +85,7 @@ Stops the daemon's process group (both browsers) and the relay it started, delet
 ## Helpers
 
 - `scripts/jamctl.mjs` (executable). `$J help` lists every command and flag.
+- `scripts/update-drive.mjs` (executable). Drives the self-update end to end against GitHub under `xvfb-run`; see `features/self-update.md`.
+- `scripts/xtype.py`, `scripts/xshot.py` (executable). Type and click into whatever X window has focus (XTest), and screenshot the X screen; used for the system folder dialog and Chrome's prompts, which Playwright cannot reach.
 - `scripts/lyrics-check.mjs` (executable). Runs pure unit checks for `extension/lyrics.js`.
 - The older `npm run e2e` (needs `npm run relay` in another terminal) is a scripted regression of the classic player bar only; prefer jamctl for proofs.
