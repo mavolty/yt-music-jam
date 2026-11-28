@@ -38,15 +38,19 @@ appendFileSync(join(install, 'popup.css'), '\n/* older build */\n');
 appendFileSync(join(install, 'config.js'), '\n// older build\n');
 const stale = ['popup.css', 'config.js'];
 
-// Type a path into the GTK folder picker, then accept Chrome's edit prompt.
-async function pickFolder(path, allow = true) {
+// Type a path into the GTK folder picker, click Open, then Allow on Chrome's
+// "edit files" prompt. Return in GTK's path box cancels the dialog, so the
+// buttons are clicked; their positions hold for a 1280x900 window at 0,0.
+const OPEN_BUTTON = '1074,798';
+const ALLOW_BUTTON = '786,192';
+async function pickFolder(path) {
+  const label = path === install ? 'install' : 'decoy';
   await sleep(2500);
   keys('key:ctrl+l', 'sleep:0.6', path, 'sleep:0.8');
-  shot(`picker-${path === install ? 'install' : 'decoy'}`);
-  keys('key:Return', 'sleep:2');
-  if (path !== install) return; // a wrong folder is refused before Chrome asks
-  shot('edit-prompt');
-  if (allow) keys('key:Tab', 'sleep:0.3', 'key:Return'); // focus starts on "Don't Allow"
+  shot(`picker-${label}`);
+  keys(`click:${OPEN_BUTTON}`, 'sleep:2');
+  shot(`edit-prompt-${label}`);
+  keys(`click:${ALLOW_BUTTON}`, 'sleep:1.5');
 }
 
 const context = await chromium.launchPersistentContext(join(evidence, 'profile'), {
