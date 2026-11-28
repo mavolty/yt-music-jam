@@ -20,6 +20,8 @@ $J up                                      # or: $J up --variant A=classic,B=min
 
 `up` starts `wrangler dev --local` on 127.0.0.1:8797 with its own state dir, then a detached daemon that launches two headless Chromium profiles with the unpacked `extension/`, points both at the local relay, opens music.youtube.com, loads `dQw4w9WgXcQ`, waits until it actually plays, and pauses it. It is ready when it prints the doctor JSON with `"healthy": true`; this takes 20 to 60 s. `HEADED=1 $J up` shows the browsers.
 
+`--lrclib-skew <seconds>` adds that many seconds to every LRCLIB record's duration, to reach the "Timing approximate" lyrics path (see `features/lyrics.md`).
+
 `--variant` pins YouTube Music's player bar per profile. YouTube Music A/B tests two bars: `classic` (`ytmusic-player-bar`) and `miniplayer` (`ytmusic-miniplayer` with `ytmusic-wiz-player-controls`). The experiment flag behind it is `music_web_enable_wiz_miniplayer`; jamctl pins it with an init script. Without `--variant` each profile gets whatever YouTube serves. Any change that touches player-bar input must be proved on both variants.
 
 Only one run can be live at a time. `up` refuses if a run is live or if something else already serves the relay port; never drive an instance you did not start (pass `--relay-port`/`--control-port` to avoid a clash).
@@ -47,9 +49,11 @@ Every command prints JSON. `--who A|B` picks the profile. A is the Host by conve
 | Pick a song from search | `$J pick --who B --query "abba gimme gimme gimme"` |
 | Load a song the way the app does | `$J load --who A --video-id dQw4w9WgXcQ` |
 | Read both players + Jam panel | `$J probe` |
-| Open and read the Jam panel | `$J panel --who A --open true [--tab queue\|chat]` |
+| Open and read the Jam panel | `$J panel --who A --open true [--tab queue\|chat\|lyrics]` |
 | Send a Chat message | `$J chat-send --who A --text "Halo 👋"` |
 | Read Chat tab + unread badge | `$J chat-read --who B` |
+| Read Lyrics tab (without switching tabs) | `$J lyrics --who A` |
+| Nudge approximate lyrics timing (−/+ 0.25 s) | `$J lyrics-shift --who A --delta 0.25\|-0.25` |
 | ▶ / ✕ on a queued song in the panel | `$J queue-act --who B --index 0 --action play\|remove` |
 | Position difference A vs B | `$J drift --samples 20` |
 | Popup status / leave / end | `$J status --who B`, `$J leave --who A` |
@@ -80,4 +84,5 @@ Stops the daemon's process group (both browsers) and the relay it started, delet
 ## Helpers
 
 - `scripts/jamctl.mjs` (executable). `$J help` lists every command and flag.
+- `scripts/lyrics-check.mjs` (executable). Runs pure unit checks for `extension/lyrics.js`.
 - The older `npm run e2e` (needs `npm run relay` in another terminal) is a scripted regression of the classic player bar only; prefer jamctl for proofs.

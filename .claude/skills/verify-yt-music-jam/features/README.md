@@ -31,4 +31,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Shared playback controls](./playback-controls.md): play/pause, seek, next, previous from the player bar, keyboard and media keys on both player bar variants, and staying in sync.
 - [Jam queue](./jam-queue.md): "Add to queue" and "Play next", the Jam panel, play now, remove, Next playing the queue.
 - [Chat](./chat.md): Chat tab in the Jam panel, live messages, unread badge and toasts, keyboard isolation, and history sync on join/reconnect.
+- [Lyrics](./lyrics.md): Lyrics tab in the Jam panel, Synced lyrics highlight and auto-scroll, LRCLIB/YouTube Music fallback chain, and shared timing shift.
 - [Picking songs and autoplay](./song-change.md): picking a song in YouTube Music switches everyone; at song end the Host's autoplay picks.

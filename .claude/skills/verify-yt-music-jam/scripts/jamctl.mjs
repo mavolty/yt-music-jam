@@ -90,7 +90,12 @@ async function up(flags) {
   const log = openSync(join(evidence, 'daemon.log'), 'a');
   const daemon = spawn(process.execPath, [fileURLToPath(import.meta.url), 'daemon'], {
     cwd: REPO, detached: true, stdio: ['ignore', log, log],
-    env: { ...process.env, JAM_RUN: JSON.stringify({ runId, scratch, evidence, relay, controlPort, variant: flags.variant || '' }) }
+    env: {
+      ...process.env,
+      // Lets context.route see the extension service worker's fetches (LRCLIB).
+      PW_EXPERIMENTAL_SERVICE_WORKER_NETWORK_EVENTS: '1',
+      JAM_RUN: JSON.stringify({ runId, scratch, evidence, relay, controlPort, variant: flags.variant || '', lrclibSkew: Number(flags['lrclib-skew'] || 0) })
+    }
   });
   daemon.unref();
   writeFileSync(STATE, JSON.stringify({ runId, scratch, evidence, relay, relayPid, daemonPid: daemon.pid, controlPort }, null, 2));
@@ -142,6 +147,19 @@ async function daemon() {
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     await worker.evaluate(relay => chrome.storage.local.set({ relay }), run.relay);
     if (wanted[label]) await context.addInitScript(forceVariant, wanted[label] === 'miniplayer');
+    // Fault injection for the "Timing approximate" path: LRCLIB nearly always
+    // has a recording of the right length, so shift every record's duration.
+    if (run.lrclibSkew) {
+      await context.route('https://lrclib.net/api/**', async route => {
+        try {
+          const response = await route.fetch();
+          const body = await response.json().catch(() => null);
+          if (!body) return await route.fulfill({ response });
+          for (const rec of Array.isArray(body) ? body : [body]) if (Number.isFinite(rec?.duration)) rec.duration += run.lrclibSkew;
+          await route.fulfill({ response, json: body });
+        } catch {}
+      });
+    }
     // Logged-out profiles get ads; strip them so playback behaves like Premium.
     await context.route('**/youtubei/v1/player?*', async route => {
       try {
@@ -358,6 +376,42 @@ async function daemon() {
         return { unread, tab, messages };
       });
     },
+    async lyrics({ who }) {
+      return profiles[who].page.evaluate(() => {
+        const root = document.querySelector('#ytm-jam-root')?.shadowRoot;
+        const panel = root?.querySelector('.panel-lyrics');
+        if (!panel) {
+          return { kind: null, source: null, label: '', approximate: false, shift: 0, lineCount: 0, activeIndex: -1, activeText: null };
+        }
+        const bar = panel.querySelector('.lyrics-bar');
+        const label = (bar && !bar.hidden && panel.querySelector('.lyrics-label')?.textContent?.trim())
+          || panel.querySelector('.lyrics-empty')?.textContent?.trim()
+          || '';
+        const lines = [...panel.querySelectorAll('.lyrics-line')];
+        const activeIndex = lines.findIndex(n => n.classList.contains('active'));
+        const activeText = activeIndex >= 0 ? lines[activeIndex].textContent : null;
+        return {
+          kind: panel.dataset.kind || null,
+          source: panel.dataset.source || null,
+          label,
+          approximate: panel.dataset.approximate === 'true',
+          shift: Number(panel.dataset.shift || 0),
+          lineCount: lines.length,
+          activeIndex,
+          activeText
+        };
+      });
+    },
+    async lyricsShift({ who, delta }) {
+      const p = profiles[who];
+      const step = Number(delta);
+      if (step !== 0.25 && step !== -0.25) throw new Error('delta must be 0.25 or -0.25');
+      await commands.panel({ who, open: true, tab: 'lyrics' });
+      const btn = p.page.locator(step > 0 ? '#ytm-jam-root .shift-plus' : '#ytm-jam-root .shift-minus');
+      await btn.click({ timeout: 5000 });
+      await sleep(100);
+      return commands.lyrics({ who });
+    },
     async queueAct({ who, index = 0, action }) {
       const p = profiles[who];
       await commands.panel({ who, open: true, tab: 'queue' });
@@ -417,7 +471,7 @@ async function daemon() {
 
 const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest profile)
 
-  up [--variant A=classic|miniplayer,B=...] [--relay URL] [--relay-port 8797] [--control-port 8798]
+  up [--variant A=classic|miniplayer,B=...] [--lrclib-skew 20] [--relay URL] [--relay-port 8797] [--control-port 8798]
                                    start relay + both browsers on music.youtube.com, paused on ${SONG}
   doctor                           relay, browsers, player-bar variant, relay override, Jam status
   down                             stop what \`up\` started; evidence stays in artifacts/verify/<run>/
@@ -432,9 +486,11 @@ const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest
   key --who A|B --key " "          keyboard shortcut on the page (" ", j, k, Shift+ArrowRight ...)
   queue-add --who A|B --query "a-ha take on me" [--next true]   search + song menu "Add to queue"/"Play next"
   pick --who A|B --query "abba gimme" [--index 0]               search + click a song title
-  panel --who A|B [--open true] [--tab queue|chat]   Jam panel state (opens/switches tab with real clicks)
+  panel --who A|B [--open true] [--tab queue|chat|lyrics]   Jam panel state (opens/switches tab with real clicks)
   chat-send --who A|B --text "Halo"                  open Chat tab, type text, press Enter
   chat-read --who A|B                                unread badge, active tab, and messages in the panel
+  lyrics --who A|B                                   Lyrics tab state without changing the open tab
+  lyrics-shift --who A|B --delta 0.25|-0.25          open Lyrics tab and click + or − with a real click
   queue-act --who A|B --index 0 --action play|remove   click a queued row's ▶ or ✕ in the Jam panel
   shot --who A|B --name label [--popup true]   screenshot into the evidence dir
   eval --who A|B --js "<expression>"           evaluate in the YTM page (read-only checks)
