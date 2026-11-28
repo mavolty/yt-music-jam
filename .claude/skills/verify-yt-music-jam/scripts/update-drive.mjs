@@ -43,6 +43,7 @@ const stale = ['popup.css', 'config.js'];
 // buttons are clicked; their positions hold for a 1280x900 window at 0,0.
 const OPEN_BUTTON = '1074,798';
 const ALLOW_BUTTON = '786,192';
+const ALLOW_EVERY_VISIT = '280,349'; // Chrome's prompt for a remembered folder after a restart
 async function pickFolder(path) {
   const label = path === install ? 'install' : 'decoy';
   await sleep(2500);
@@ -53,6 +54,10 @@ async function pickFolder(path) {
   keys(`click:${ALLOW_BUTTON}`, 'sleep:1.5');
 }
 
+// A real install has Developer mode on (Load unpacked needs it). Without it
+// Chrome disables an unpacked extension the moment it reloads itself.
+mkdirSync(join(evidence, 'profile', 'Default'), { recursive: true });
+writeFileSync(join(evidence, 'profile', 'Default', 'Preferences'), JSON.stringify({ extensions: { ui: { developer_mode: true } } }));
 const context = await chromium.launchPersistentContext(join(evidence, 'profile'), {
   channel: 'chromium', headless: false, viewport: null,
   args: [`--disable-extensions-except=${install}`, `--load-extension=${install}`, '--window-size=1280,900', '--window-position=0,0', '--mute-audio']
@@ -106,14 +111,28 @@ try {
   check('update page says it is current', true);
   shot('current');
 
-  // Next release: one click, no picker (the folder and permission are kept).
+  // Next release: the folder is remembered, so no picker. After the restart
+  // Chrome asks once more; "Allow on every visit" makes later updates one click.
   appendFileSync(join(install, 'popup.css'), '\n/* older again */\n');
   await page2.reload();
   await page2.waitForSelector('#go:not([hidden])', { timeout: 20000 });
-  const again = context.waitForEvent('serviceworker', { timeout: 30000 });
+  check('later updates explain "Allow on every visit"', await page2.locator('#again').isVisible());
+  let restarted = context.waitForEvent('serviceworker', { timeout: 30000 });
   await page2.click('#go');
-  await again;
-  check('second update needs one click and no folder picker', blob(join(install, 'popup.css')) === want['popup.css']);
+  await sleep(2500);
+  shot('second-update-prompt');
+  keys(`click:${ALLOW_EVERY_VISIT}`);
+  await restarted;
+  check('second update: no folder picker, one Allow', blob(join(install, 'popup.css')) === want['popup.css']);
+
+  appendFileSync(join(install, 'popup.css'), '\n/* older a third time */\n');
+  const page3 = await context.newPage();
+  await page3.goto(`chrome-extension://${id}/update.html`);
+  await page3.waitForSelector('#go:not([hidden])', { timeout: 20000 });
+  restarted = context.waitForEvent('serviceworker', { timeout: 30000 });
+  await page3.click('#go');
+  await restarted;
+  check('third update: exactly one click', blob(join(install, 'popup.css')) === want['popup.css']);
 } finally {
   await context.close();
   rmSync(join(evidence, 'profile'), { recursive: true, force: true });

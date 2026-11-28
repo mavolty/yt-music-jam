@@ -24,7 +24,9 @@ async function show() {
   $('status').textContent = `A new version is ready (${update.changed.length} file${update.changed.length === 1 ? '' : 's'} changed).`;
   $('files').replaceChildren(...update.changed.map(file => Object.assign(document.createElement('li'), { textContent: file.name })));
   $('files').hidden = false;
-  $('first').hidden = Boolean(await savedFolder());
+  const known = Boolean(await savedFolder());
+  $('first').hidden = known;
+  $('again').hidden = !known;
   const jam = await chrome.runtime.sendMessage({ type: 'status' });
   if (jam.status === 'live' || jam.status === 'reconnecting') {
     $('jam').textContent = jam.role === 'host'
