@@ -802,7 +802,9 @@ async function refreshUpdate() {
   return update;
 }
 
-chrome.alarms.create('update-check', { delayInMinutes: 1, periodInMinutes: UPDATE_EVERY_MIN });
+// The service worker starts often; creating the alarm again would restart
+// its clock each time, so create it only once.
+chrome.alarms.get('update-check').then(alarm => alarm || chrome.alarms.create('update-check', { delayInMinutes: 1, periodInMinutes: UPDATE_EVERY_MIN }));
 chrome.alarms.onAlarm.addListener(alarm => alarm.name === 'update-check' && refreshUpdate());
 
 // After an update the old content scripts in open YouTube Music tabs are cut
