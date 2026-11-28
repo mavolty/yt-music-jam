@@ -53,4 +53,10 @@ button:focus-visible { outline: 2px solid var(--me); outline-offset: 2px; }
 .np-a { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .meta { margin: 0; text-align: center; color: var(--muted); font-size: 12px; }
 .notab { margin: 16px 0 0; color: var(--muted); font-size: 13px; }
+.update {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: -6px 0 16px; padding: 8px 8px 8px 14px; border-radius: 14px;
+  background: var(--surface); border: 1px solid var(--me); font-size: 13px;
+}
+.small { padding: 7px 14px; font-size: 13px; background: var(--me); color: var(--ink); }
 .notab a { color: var(--me); }

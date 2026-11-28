@@ -46,11 +46,21 @@ function render(s) {
   $('leave').textContent = s.role === 'host' ? 'End Jam for everyone' : 'Leave Jam';
 }
 
+const STALE_MS = 10 * 60 * 1000;
+
+function renderUpdate(update) {
+  $('update').hidden = update?.state !== 'available';
+}
+
 async function init() {
-  const { name } = await chrome.storage.local.get('name');
+  const { name, update } = await chrome.storage.local.get(['name', 'update']);
   $('name').value = name || '';
   render(await call({ type: 'status' }));
+  renderUpdate(update);
+  if (!update || Date.now() - update.checkedAt > STALE_MS) renderUpdate(await call({ type: 'check-update' }));
 }
+
+$('update-go').addEventListener('click', () => chrome.tabs.create({ url: chrome.runtime.getURL('update.html') }));
 
 function myName() {
   const value = $('name').value.trim();

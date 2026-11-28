@@ -12,6 +12,7 @@
 
 import { RELAY } from './config.js';
 import { cleanTitle, mainArtist, parseLrc, chooseLyrics } from './lyrics.js';
+import { checkForUpdate } from './updater.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const SONG_LEAD = 700;
@@ -781,7 +782,48 @@ function notify() {
   chrome.runtime.sendMessage({ type: 'status', status: snapshot() }).catch(() => {});
 }
 
+// ---------- self-update ----------
+
+const UPDATE_EVERY_MIN = 6 * 60;
+
+// Stores { state: 'current' | 'available' | 'unknown', count, checkedAt } for
+// the popup and shows an arrow on the toolbar icon when a version is waiting.
+async function refreshUpdate() {
+  let update;
+  try {
+    const { state, changed, checkedAt } = await checkForUpdate();
+    update = { state, count: changed.length, checkedAt };
+  } catch (error) {
+    update = { state: 'unknown', error: error.message, checkedAt: Date.now() };
+  }
+  await chrome.storage.local.set({ update });
+  await chrome.action.setBadgeText({ text: update.state === 'available' ? '↑' : '' });
+  await chrome.action.setBadgeBackgroundColor({ color: '#c9b6ff' });
+  return update;
+}
+
+chrome.alarms.create('update-check', { delayInMinutes: 1, periodInMinutes: UPDATE_EVERY_MIN });
+chrome.alarms.onAlarm.addListener(alarm => alarm.name === 'update-check' && refreshUpdate());
+
+// After an update the old content scripts in open YouTube Music tabs are cut
+// off from the new extension; reloading the tabs brings the new ones in.
+(async () => {
+  const { reloadYtmTabs } = await chrome.storage.local.get('reloadYtmTabs');
+  if (!reloadYtmTabs) return;
+  await chrome.storage.local.remove('reloadYtmTabs');
+  for (const tab of await chrome.tabs.query({ url: 'https://music.youtube.com/*' })) chrome.tabs.reload(tab.id);
+  refreshUpdate();
+})();
+
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+  if (message.type === 'check-update') {
+    refreshUpdate().then(reply);
+    return true;
+  }
+  if (message.type === 'reload-after-update') {
+    chrome.storage.local.set({ reloadYtmTabs: true }).then(() => chrome.runtime.reload());
+    return false;
+  }
   (async () => {
     if (message.type === 'start') await begin(makeCode(), 'host', message.name);
     if (message.type === 'join') await begin(message.code.toUpperCase().replace(/[^A-Z0-9]/g, ''), 'guest', message.name);

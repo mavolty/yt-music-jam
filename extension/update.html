@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Update YT Music Jam</title>
+  <link rel="stylesheet" href="popup.css">
+  <style>
+    body { width: auto; min-height: 100vh; display: grid; place-items: center; }
+    main { width: min(440px, 100% - 32px); }
+    .files { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+    .steps { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+    .ok { color: #7be0b0; }
+  </style>
+</head>
+<body>
+  <main>
+    <section>
+      <h1>Update</h1>
+      <p class="lede" id="status" role="status">Checking for a new version…</p>
+      <ul class="files" id="files" hidden></ul>
+      <p class="hint" id="jam" hidden></p>
+      <ol class="steps" id="first" hidden>
+        <li>Click <b>Update now</b>.</li>
+        <li>Pick the folder you loaded in <b>chrome://extensions</b> (the one with <b>manifest.json</b> in it).</li>
+        <li>Click <b>Allow</b> when Chrome asks to let YT Music Jam edit files. Next time it is one click.</li>
+      </ol>
+      <button id="go" class="primary" hidden>Update now</button>
+      <p class="error" id="error" role="alert"></p>
+    </section>
+  </main>
+  <script src="update.js" type="module"></script>
+</body>
+</html>
