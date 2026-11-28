@@ -11,6 +11,14 @@ const SONG = 'dQw4w9WgXcQ';
 const results = [];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// YouTube Music A/B tests two player bars; a profile gets either one.
+const BAR = {
+  play: 'ytmusic-player-bar #play-pause-button, .ytmusicPlayerControlsPlayPauseButton button',
+  next: 'ytmusic-player-bar .next-button, .ytmusicPlayerControlsNextButton button',
+  progress: 'ytmusic-player-bar #progress-bar, input.ytMusicMiniPlayerProgressBar'
+};
+const bar = (b, name) => b.page.locator(BAR[name]).filter({ visible: true }).first();
+
 function check(name, ok, detail = '') {
   results.push({ name, ok });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`);
@@ -105,6 +113,8 @@ async function main() {
     const joined = await until(async () => (await probe(B)).id === SONG, 20000);
     check('guest loads the host song', Boolean(joined));
     await noAds(B);
+    const variant = b => b.page.evaluate(() => (document.querySelector('ytmusic-miniplayer') ? 'miniplayer' : 'classic'));
+    console.log(`      player bars: A ${await variant(A)}, B ${await variant(B)}`);
     await sleep(5000);
     let d = await drift(A, B);
     check('in sync after join (median < 50 ms)', d.median < 50, `median ${d.median} ms, max ${d.max} ms, n=${d.n}`);
@@ -113,7 +123,7 @@ async function main() {
     await Promise.all([watchFlips(A), watchFlips(B)]);
     await B.page.evaluate(() => addEventListener('pointerup', () => { window.__clickAt = performance.timeOrigin + performance.now(); }, true));
     await A.page.evaluate(() => document.querySelector('#movie_player video').addEventListener('pause', () => { window.__pauseAt = performance.timeOrigin + performance.now(); }, { once: true }));
-    await B.page.click('ytmusic-player-bar #play-pause-button');
+    await bar(B, 'play').click();
     const paused = await until(async () => (await probe(A)).paused, 3000, 10);
     const latency = Math.round(await A.page.evaluate(() => window.__pauseAt) - await B.page.evaluate(() => window.__clickAt));
     check('guest pause reaches host fast (< 300 ms)', Boolean(paused) && latency < 300, `${latency} ms click to pause`);
@@ -146,9 +156,9 @@ async function main() {
     check('in sync after seek (median < 50 ms)', d.median < 50, `median ${d.median} ms, max ${d.max} ms`);
 
     // Click the progress bar on the host.
-    const bar = await A.page.locator('ytmusic-player-bar #progress-bar').boundingBox();
+    const box = await bar(A, 'progress').boundingBox();
     const aim = (await probe(A)).t < 100 ? 0.75 : 0.25; // always a big jump
-    await A.page.mouse.click(bar.x + bar.width * aim, bar.y + bar.height / 2);
+    await A.page.mouse.click(box.x + box.width * aim, box.y + box.height / 2);
     await sleep(5000);
     const [pa, pb] = await Promise.all([probe(A), probe(B)]);
     const want = 213 * aim;
@@ -164,7 +174,7 @@ async function main() {
     check('host panel shows the queued song', hostSees === 1, `items ${hostSees}`);
 
     // Next on the host plays the queued song for both, and it sticks.
-    await A.page.click('ytmusic-player-bar .next-button');
+    await bar(A, 'next').click();
     const moved = await until(async () => {
       const [x, y] = await Promise.all([probe(A), probe(B)]);
       return x.id === queued && y.id === queued;
@@ -198,7 +208,7 @@ async function main() {
     check('in sync after switching songs (median < 50 ms)', d.median < 50, `median ${d.median} ms, max ${d.max} ms`);
 
     // Song end: both move on to the same next song, chosen by the host.
-    const bar2 = await B.page.locator('ytmusic-player-bar #progress-bar').boundingBox();
+    const bar2 = await bar(B, 'progress').boundingBox();
     await B.page.mouse.click(bar2.x + bar2.width * 0.985, bar2.y + bar2.height / 2);
     const advanced = await until(async () => {
       const [x, y] = await Promise.all([probe(A), probe(B)]);
