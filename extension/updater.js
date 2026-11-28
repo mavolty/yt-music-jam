@@ -18,9 +18,14 @@ export async function blobSha(bytes) {
   return [...digest].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+const TIMEOUT = 15000;
+
+// The browser cache revalidates with ETags; GitHub does not count a 304
+// against the 60 requests per hour it allows without a login.
 async function getJson(url) {
-  const res = await fetch(url, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' });
-  if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
+  const res = await fetch(url, { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(TIMEOUT) });
+  if (res.status === 403 || res.status === 429) throw new Error('GitHub is limiting update checks from your network right now. Try again in an hour.');
+  if (!res.ok) throw new Error(`GitHub answered ${res.status}.`);
   return res.json();
 }
 
@@ -55,7 +60,8 @@ export async function checkForUpdate() {
 export async function downloadChanged(changed) {
   const out = [];
   for (const file of changed) {
-    const res = await fetch(file.url, { cache: 'no-store' });
+    if (!file.url.startsWith(`https://raw.githubusercontent.com/${REPO}/`)) throw new Error(`Unexpected download address for ${file.name}`);
+    const res = await fetch(file.url, { signal: AbortSignal.timeout(TIMEOUT) });
     if (!res.ok) throw new Error(`Could not download ${file.name} (${res.status})`);
     const bytes = await res.arrayBuffer();
     if (await blobSha(bytes) !== file.sha) throw new Error(`${file.name} did not match GitHub's copy`);
@@ -64,7 +70,15 @@ export async function downloadChanged(changed) {
   return out;
 }
 
-// The picked folder must be the one Chrome runs this extension from.
+// After writing: Chrome serves an unpacked extension's files from disk, so
+// if they still differ, the folder written was a copy, not the loaded one.
+export async function landed(changed) {
+  for (const file of changed) if (await localSha(file.name) !== file.sha) return false;
+  return true;
+}
+
+// The picked folder must look like the one Chrome runs this extension from.
+// An identical copy also passes; landed() catches that after writing.
 export async function isThisExtension(dir) {
   try {
     const picked = await (await (await dir.getFileHandle('manifest.json')).getFile()).arrayBuffer();
@@ -102,6 +116,11 @@ export async function savedFolder() {
     req.onsuccess = () => resolve(req.result || null);
     req.onerror = () => resolve(null);
   });
+}
+
+export async function forgetFolder() {
+  const tx = (await db()).transaction('handles', 'readwrite');
+  tx.objectStore('handles').delete('extension');
 }
 
 export async function saveFolder(handle) {

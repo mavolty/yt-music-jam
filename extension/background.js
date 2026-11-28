@@ -786,21 +786,30 @@ function notify() {
 
 const UPDATE_EVERY_MIN = 6 * 60;
 
-// Stores { state: 'current' | 'available' | 'unknown', count, checkedAt } for
-// the popup and shows an arrow on the toolbar icon when a version is waiting.
+const showBadge = update => Promise.all([
+  chrome.action.setBadgeText({ text: update?.state === 'available' ? '↑' : '' }),
+  chrome.action.setBadgeBackgroundColor({ color: '#c9b6ff' })
+]);
+
+// Stores { state: 'current' | 'available', count, checkedAt, error? } for the
+// popup and shows an arrow on the toolbar icon when a version is waiting. A
+// failed check keeps the last answer, so a known update does not disappear.
 async function refreshUpdate() {
+  const { update: last } = await chrome.storage.local.get('update');
   let update;
   try {
     const { state, changed, checkedAt } = await checkForUpdate();
     update = { state, count: changed.length, checkedAt };
   } catch (error) {
-    update = { state: 'unknown', error: error.message, checkedAt: Date.now() };
+    update = { ...(last || { state: 'current', count: 0 }), error: error.message, checkedAt: Date.now() };
   }
   await chrome.storage.local.set({ update });
-  await chrome.action.setBadgeText({ text: update.state === 'available' ? '↑' : '' });
-  await chrome.action.setBadgeBackgroundColor({ color: '#c9b6ff' });
+  await showBadge(update);
   return update;
 }
+
+// Chrome forgets badge text when it restarts.
+chrome.storage.local.get('update').then(({ update }) => showBadge(update));
 
 // The service worker starts often; creating the alarm again would restart
 // its clock each time, so create it only once.
@@ -821,7 +830,9 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     return true;
   }
   if (message.type === 'reload-after-update') {
-    chrome.runtime.reload();
+    // Leave properly first: a Host that just vanished would strand Guests
+    // for the relay's 30 s grace instead of ending the Jam at once.
+    leave().finally(() => chrome.runtime.reload());
     return false;
   }
   (async () => {

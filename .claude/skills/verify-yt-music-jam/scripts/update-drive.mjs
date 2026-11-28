@@ -22,6 +22,7 @@ const runId = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
 const evidence = join(REPO, 'artifacts', 'verify', `update-${runId}`);
 const install = join(evidence, 'install', 'extension'); // the folder the "user" loaded
 const decoy = join(evidence, 'install', 'not-the-extension');
+const copy = join(evidence, 'install', 'copy-of-extension'); // identical files, but not what Chrome loaded
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const keys = (...k) => execFileSync('python3', [join(HERE, 'xtype.py'), ...k]);
 const shot = name => execFileSync('python3', [join(HERE, 'xshot.py'), join(evidence, `${name}.png`)]);
@@ -33,19 +34,24 @@ if (!process.env.DISPLAY) throw new Error('No X display. Run under xvfb-run (see
 mkdirSync(decoy, { recursive: true });
 writeFileSync(join(decoy, 'manifest.json'), '{"name":"something else"}');
 cpSync(join(REPO, 'extension'), install, { recursive: true });
-// Make the install older than GitHub: two files differ.
+// Make the install older than GitHub: three files differ, the manifest too.
 appendFileSync(join(install, 'popup.css'), '\n/* older build */\n');
 appendFileSync(join(install, 'config.js'), '\n// older build\n');
-const stale = ['popup.css', 'config.js'];
+writeFileSync(join(install, 'manifest.json'), readFileSync(join(install, 'manifest.json'), 'utf8').replace('"description": "', '"description": "Older build. '));
+const stale = ['popup.css', 'config.js', 'manifest.json'];
+cpSync(install, copy, { recursive: true });
+const decoyBefore = readFileSync(join(decoy, 'manifest.json'), 'utf8');
 
 // Type a path into the GTK folder picker, click Open, then Allow on Chrome's
 // "edit files" prompt. Return in GTK's path box cancels the dialog, so the
 // buttons are clicked; their positions hold for a 1280x900 window at 0,0.
 const OPEN_BUTTON = '1074,798';
 const ALLOW_BUTTON = '786,192';
-const ALLOW_EVERY_VISIT = '280,349'; // Chrome's prompt for a remembered folder after a restart
+// Chrome's prompt for remembered folders after a restart lists every folder
+// granted so far (here 3), one 34 px row each, above its buttons.
+const ALLOW_EVERY_VISIT = `280,${349 + 34}`;
 async function pickFolder(path) {
-  const label = path === install ? 'install' : 'decoy';
+  const label = path === install ? 'install' : path === copy ? 'copy' : 'decoy';
   await sleep(2500);
   keys('key:ctrl+l', 'sleep:0.6', path, 'sleep:0.8');
   shot(`picker-${label}`);
@@ -79,7 +85,7 @@ try {
   const [page] = await Promise.all([context.waitForEvent('page'), popup.click('#update-go')]);
   await page.waitForSelector('#go:not([hidden])', { timeout: 20000 });
   const status = await page.locator('#status').innerText();
-  check('update page lists the changed files', /2 files changed/.test(status), status);
+  check('update page lists the changed files', /3 files changed/.test(status), status);
 
   // Wrong folder first: refused, nothing written.
   await page.click('#go');
@@ -87,7 +93,17 @@ try {
   await page.waitForFunction(() => document.getElementById('error').textContent, null, { timeout: 10000 });
   const refusal = await page.locator('#error').innerText();
   check('a folder that is not the extension is refused', /not the folder/.test(refusal), refusal);
+  check('and nothing was written there', readFileSync(join(decoy, 'manifest.json'), 'utf8') === decoyBefore);
   shot('refused');
+
+  // An identical copy passes the manifest check but is not what Chrome runs:
+  // caught after writing, the folder is forgotten, the extension untouched.
+  await page.click('#go');
+  await pickFolder(copy);
+  await page.waitForFunction(() => /copy of the extension/.test(document.getElementById('error').textContent), null, { timeout: 20000 });
+  check('an identical copy is caught after writing', true, await page.locator('#error').innerText());
+  check('and the loaded folder is unchanged', blob(join(install, 'popup.css')) !== blob(join(REPO, 'extension', 'popup.css')));
+  shot('copy-refused');
 
   // Right folder: files written, extension and YouTube Music reload.
   const ytmReloaded = ytm.waitForEvent('load', { timeout: 30000 });
@@ -101,9 +117,17 @@ try {
   const want = Object.fromEntries(stale.map(f => [f, blob(join(REPO, 'extension', f))]));
   check('stale files now match GitHub', stale.every(f => blob(join(install, f)) === want[f]), stale.join(', '));
 
+  const after = await worker.evaluate(async () => {
+    for (let i = 0; i < 40; i++) {
+      const { update } = await chrome.storage.local.get('update');
+      if (update?.state === 'current') return { update, badge: await chrome.action.getBadgeText({}) };
+      await new Promise(r => setTimeout(r, 500));
+    }
+    return { update: (await chrome.storage.local.get('update')).update, badge: await chrome.action.getBadgeText({}) };
+  });
+  check('extension now reports current and clears the badge', after.update?.state === 'current' && after.badge === '', JSON.stringify(after));
   const popup2 = await context.newPage();
   await popup2.goto(`chrome-extension://${id}/popup.html`);
-  await sleep(4000);
   check('popup has no banner after updating', await popup2.locator('#update').isHidden());
   const page2 = await context.newPage();
   await page2.goto(`chrome-extension://${id}/update.html`);
