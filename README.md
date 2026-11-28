@@ -31,14 +31,28 @@ music.youtube.com tab                         Cloudflare
 - **Sync.** Both browsers measure their offset to the relay clock. Every playback change carries the server time it takes effect, and starts wait for that moment. Small drift is corrected by nudging playback speed up to ±5%, with pitch preserved. Gaps over 200 ms trigger a seek, and the extension learns how far ahead to seek on your machine.
 - **End to end encrypted.** AES-GCM with a key derived from the code. The relay only sees ciphertext.
 
-## Set up
+## Install
 
-1. The relay is live at `https://yt-music-together.saddamh2403.workers.dev` (already set in `extension/config.js`). To redeploy after changing `relay/worker.js`:
-   ```sh
-   npm install
-   CLOUDFLARE_API_TOKEN=... npm run deploy   # token from the "Edit Cloudflare Workers" template
-   ```
-2. On both laptops, open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and pick the `extension` folder. Or run `npm run pack` and share `yt-music-jam.zip`.
+1. Download [the latest version](https://github.com/mavolty/yt-music-jam/archive/refs/heads/jam.zip) and unzip it somewhere it can stay (not a folder that gets cleaned up).
+2. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked** and pick the `extension` folder inside it.
+
+### Updating
+
+The extension checks GitHub every few hours. When a new version is out, its toolbar icon shows ↑:
+
+1. Click the icon, then **Update**.
+2. The first time, pick the same `extension` folder you loaded and click **Allow**. If Chrome asks again after a restart, choose **Allow on every visit**.
+
+From then on an update is one click. The extension restarts and your YouTube Music tabs reload; if you were in a Jam, rejoin it (a Host starts a new one).
+
+## Relay
+
+The relay is live at `https://yt-music-together.saddamh2403.workers.dev` (already set in `extension/config.js`). To redeploy after changing `relay/worker.js`:
+
+```sh
+npm install
+CLOUDFLARE_API_TOKEN=... npm run deploy   # token from the "Edit Cloudflare Workers" template
+```
 
 ## Use
 

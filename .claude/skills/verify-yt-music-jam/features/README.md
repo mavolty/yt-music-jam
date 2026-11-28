@@ -33,3 +33,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Chat](./chat.md): Chat tab in the Jam panel, live messages, unread badge and toasts, keyboard isolation, and history sync on join/reconnect.
 - [Lyrics](./lyrics.md): Lyrics tab in the Jam panel, Synced lyrics highlight and auto-scroll, LRCLIB/YouTube Music fallback chain, and shared timing shift.
 - [Picking songs and autoplay](./song-change.md): picking a song in YouTube Music switches everyone; at song end the Host's autoplay picks.
+- [Self-update](./self-update.md): the ↑ badge, the Update page, the folder grant, and one-click updates from GitHub (its own driver, `scripts/update-drive.mjs`).
