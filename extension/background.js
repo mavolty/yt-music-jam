@@ -1,7 +1,9 @@
 // Jam session: owns the shared state, the relay socket and the server clock.
 //
 // Shared state merges without a leader, so both peers can act instantly:
-//   play  – last-writer-wins register ordered by (v, by)
+//   play  – last-writer-wins register ordered by (v, by). Its `trail` holds
+//           the songs played before this one, newest last, so the Jam
+//           history always wins or loses together with Now playing.
 //   items – queue entries keyed by id, ordered by (order, id)
 //   gone  – ids removed from the queue (played or deleted)
 // Every change broadcasts the whole state and receivers merge it, so
@@ -13,9 +15,16 @@ import { RELAY } from './config.js';
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const SONG_LEAD = 700;
 const RECONNECT_MS = [250, 500, 1000, 2000, 4000];
+const TRAIL_KEEP = 20;
+const RESTART_AFTER = 3; // seconds into a song after which Previous restarts it
+const CHAT_KEEP = 200;
+const CHAT_MAX_LEN = 500;
+const CHAT_CHUNK_BYTES = 28000;
+const CHAT_AGE_MAX = 13 * 60 * 60 * 1000; // a Jam lasts at most 12 h
 
 let session = null; // { code, role, peer, name, key, roomId }
 let state = emptyState();
+let chat = new Map(); // id -> { id, by, name, text, at }
 let lamport = 0;
 let ws = null;
 let wsGeneration = 0;
@@ -86,7 +95,12 @@ const queue = () => Object.values(state.items).sort((a, b) => a.order - b.order 
 function setPlay(changes) {
   lamport += 1;
   const base = state.play || { videoId: null, playing: false, pos: 0, at: serverNow() };
-  state.play = { ...base, ...changes, v: lamport, by: session.peer };
+  const next = { ...base, ...changes, v: lamport, by: session.peer };
+  if (!changes.trail && base.videoId && next.videoId !== base.videoId) {
+    const { videoId, title, artist } = base;
+    next.trail = [...(base.trail || []), { videoId, title, artist }].slice(-TRAIL_KEEP);
+  }
+  state.play = next;
   commit(true);
 }
 
@@ -117,6 +131,17 @@ function popHead() {
   delete state.items[head.id];
   playNow(head, { from: head.byName });
   return true;
+}
+
+// Previous: restart the song, or within its first seconds go back to the
+// song the Jam played before it. Popping the trail means pressing Previous
+// again walks further back.
+function stepBack(play) {
+  const trail = play.trail || [];
+  if (positionNow(play) > RESTART_AFTER || !trail.length) {
+    return setPlay({ pos: 0, at: serverNow() + (play.playing ? lead() : 0) });
+  }
+  playNow(trail.at(-1), { trail: trail.slice(0, -1), from: undefined });
 }
 
 function handleIntent(intent) {
@@ -151,9 +176,7 @@ function handleIntent(intent) {
       else send({ t: 'native', cmd: 'next' });
       break;
     case 'prev':
-      if (play && positionNow(play) > 3) setPlay({ pos: 0, at: serverNow() + (play.playing ? lead() : 0) });
-      else if (session.role === 'host') sendPage({ type: 'native', cmd: 'prev' });
-      else send({ t: 'native', cmd: 'prev' });
+      if (play) stepBack(play);
       break;
     case 'enqueue': {
       const live = queue();
@@ -183,6 +206,68 @@ function handleIntent(intent) {
   }
 }
 
+// ---------- chat ----------
+
+const byTime = (a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+const chatList = () => [...chat.values()].sort(byTime);
+
+function validChat(m) {
+  return Boolean(
+    m && typeof m === 'object'
+    && typeof m.id === 'string' && m.id.length > 0 && m.id.length <= 64
+    && typeof m.by === 'string' && m.by.length > 0 && m.by.length <= 64
+    && typeof m.name === 'string' && m.name.length <= 100
+    && typeof m.text === 'string' && m.text.trim().length > 0 && m.text.length <= CHAT_MAX_LEN
+    // Within a Jam's lifetime: a far-future stamp would sort last forever
+    // and push every real message out of the 200 kept.
+    && typeof m.at === 'number' && Math.abs(m.at - serverNow()) < CHAT_AGE_MAX
+  );
+}
+
+function mergeChat(incoming) {
+  const added = [];
+  for (const raw of incoming) {
+    if (!validChat(raw) || chat.has(raw.id)) continue;
+    const msg = { id: raw.id, by: raw.by, name: raw.name, text: raw.text, at: raw.at };
+    chat.set(msg.id, msg);
+    added.push(msg);
+  }
+  if (!added.length) return [];
+  if (chat.size > CHAT_KEEP) {
+    const all = chatList();
+    for (const old of all.slice(0, all.length - CHAT_KEEP)) chat.delete(old.id);
+  }
+  return added.filter(m => chat.has(m.id));
+}
+
+function sendChat(text) {
+  if (!session || status === 'ended' || typeof text !== 'string') return;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > CHAT_MAX_LEN) return;
+  const msg = { id: crypto.randomUUID(), by: session.peer, name: session.name, text: trimmed, at: serverNow() };
+  mergeChat([msg]);
+  send({ t: 'chat', msg });
+  pushChat([msg]);
+}
+
+function sendChatHistory() {
+  const all = chatList();
+  if (!all.length) return;
+  let batch = [];
+  let size = 32;
+  for (const msg of all) {
+    const msgSize = enc.encode(JSON.stringify(msg)).length + 1;
+    if (batch.length && size + msgSize > CHAT_CHUNK_BYTES) {
+      send({ t: 'chat-sync', messages: batch });
+      batch = [];
+      size = 32;
+    }
+    batch.push(msg);
+    size += msgSize;
+  }
+  if (batch.length) send({ t: 'chat-sync', messages: batch });
+}
+
 // ---------- relay ----------
 
 async function send(message) {
@@ -210,6 +295,7 @@ function connect() {
     burstPing();
     send({ t: 'hello' });
     broadcast();
+    sendChatHistory();
     notify();
   };
 
@@ -243,13 +329,29 @@ function connect() {
 }
 
 function receive(message) {
-  if (message.t === 'hello') return broadcast();
+  if (message.t === 'hello') {
+    broadcast();
+    sendChatHistory();
+    return;
+  }
   if (message.t === 'state') {
     const playChanged = merge(message.state);
     if (playChanged) pushTarget();
     pushQueue();
     persist();
     notify();
+    return;
+  }
+  if (message.t === 'chat') {
+    const added = mergeChat([message.msg]);
+    if (added.length) pushChat(added);
+    return;
+  }
+  if (message.t === 'chat-sync') {
+    if (Array.isArray(message.messages)) {
+      const added = mergeChat(message.messages);
+      if (added.length) pushChat([]);
+    }
     return;
   }
   if (message.t === 'native' && session.role === 'host') {
@@ -299,14 +401,25 @@ function pushTarget() {
 }
 
 function pushQueue() {
-  const others = peers.filter(p => p.peer !== session?.peer).map(p => state.names[p.peer] || 'Partner');
+  const partnerPeers = peers.filter(p => p.peer !== session?.peer).map(p => ({ peer: p.peer, name: state.names[p.peer] || 'Guest' }));
   sendPage({
     type: 'jam',
     jam: session ? {
-      code: session.code, role: session.role, status, partners: others,
-      queue: queue(), nowPlaying: state.play, me: session.peer, myName: session.name
+      code: session.code, role: session.role, status,
+      partners: partnerPeers.map(p => p.name), partnerPeers,
+      queue: queue(), nowPlaying: state.play, me: session.peer, myName: session.name,
+      names: { ...state.names }
     } : null
   });
+}
+
+// Every chat change passes through here, so it also keeps the stored copy
+// that survives a service-worker restart. Stored apart from the Jam state so
+// a seek does not rewrite 200 messages.
+function pushChat(live = []) {
+  const messages = chatList();
+  sendPage({ type: 'chat', messages, live });
+  if (session) chrome.storage.session.set({ jamChat: messages });
 }
 
 chrome.runtime.onConnect.addListener(newPort => {
@@ -316,9 +429,11 @@ chrome.runtime.onConnect.addListener(newPort => {
   newPort.onMessage.addListener(message => {
     if (newPort !== port) return;
     if (message.type === 'intent') handleIntent(message.intent);
+    if (message.type === 'chat') sendChat(message.text);
     if (message.type === 'hello') {
       pushTarget();
       pushQueue();
+      pushChat();
     }
   });
   newPort.onDisconnect.addListener(() => {
@@ -342,6 +457,7 @@ async function begin(code, role, name) {
   session = { code, role, name, peer, roomId, key, relay: stored.relay };
   state = emptyState();
   state.names[peer] = name;
+  chat = new Map();
   lamport = 0;
   endedReason = '';
   reconnectAttempt = 0;
@@ -349,6 +465,7 @@ async function begin(code, role, name) {
   sendPage({ type: 'seed' });
   pushTarget();
   pushQueue();
+  pushChat();
   persist();
 }
 
@@ -359,10 +476,12 @@ function end(reason) {
   ws?.close();
   ws = null;
   clearInterval(pingTimer);
+  chat = new Map();
   sendPage({ type: 'target', play: null, role: null });
   pushQueue();
+  pushChat();
   notify();
-  chrome.storage.session.remove('jam');
+  chrome.storage.session.remove(['jam', 'jamChat']);
 }
 
 async function leave(announce = true) {
@@ -371,11 +490,13 @@ async function leave(announce = true) {
   if (announce) end('left');
   session = null;
   state = emptyState();
+  chat = new Map();
   status = 'idle';
   peers = [];
   pushQueue();
+  pushChat();
   notify();
-  await chrome.storage.session.remove('jam');
+  await chrome.storage.session.remove(['jam', 'jamChat']);
 }
 
 function persist() {
@@ -385,20 +506,25 @@ function persist() {
 }
 
 async function restore() {
-  const { jam } = await chrome.storage.session.get('jam');
+  const { jam, jamChat } = await chrome.storage.session.get(['jam', 'jamChat']);
   if (!jam || session) return;
   const { key } = await deriveRoom(jam.session.code);
   session = { ...jam.session, key };
-  state = jam.state;
+  state = { ...emptyState(), ...jam.state };
+  chat = new Map();
+  if (Array.isArray(jamChat)) mergeChat(jamChat);
   lamport = jam.lamport;
   connect();
+  pushTarget();
+  pushQueue();
+  pushChat();
 }
 
 function snapshot() {
   return {
     status, endedReason,
     code: session?.code || null, role: session?.role || null, name: session?.name || null,
-    partners: peers.filter(p => p.peer !== session?.peer).map(p => state.names[p.peer] || 'Partner'),
+    partners: peers.filter(p => p.peer !== session?.peer).map(p => state.names[p.peer] || 'Guest'),
     nowPlaying: state.play, queueLength: queue().length, rtt: Number.isFinite(clock.rtt) ? clock.rtt : null,
     hasTab: Boolean(port)
   };
@@ -413,7 +539,7 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message.type === 'start') await begin(makeCode(), 'host', message.name);
     if (message.type === 'join') await begin(message.code.toUpperCase().replace(/[^A-Z0-9]/g, ''), 'guest', message.name);
     if (message.type === 'leave') await leave();
-    if (message.type === 'dismiss') { status = 'idle'; endedReason = ''; session = null; state = emptyState(); }
+    if (message.type === 'dismiss') { status = 'idle'; endedReason = ''; session = null; state = emptyState(); chat = new Map(); pushChat(); }
     reply(snapshot());
   })();
   return true;
