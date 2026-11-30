@@ -1,0 +1,89 @@
+# Tests
+
+Three layers, each run against the real code:
+
+| Layer | What runs | Command |
+| --- | --- | --- |
+| Property tests | fast-check properties over a deterministic simulation of whole Jams (`test/sim`), plus the pure modules | `npm test` |
+| Proofs | z3 proofs of the merge, clock and bound invariants, with counterexamples where they fail | `npm run prove` |
+| Live | random real input on two Chromium profiles on music.youtube.com through a local relay | `.claude/skills/verify-yt-music-jam/scripts/fuzz-live.mjs` (see the verify skill) |
+
+`npm run explore -- <count> <seed>` runs many random Jams and tallies broken invariants; `node --experimental-vm-modules test/sim/replay.mjs <count> <seed> <index>` re-runs one with a trace, and `test/sim/trace.mjs` samples one peer's sync loop.
+
+## The simulator
+
+`test/sim` runs the unmodified `extension/background.js`, `extension/page.js` and `relay/worker.js` on virtual time. Every timer, socket frame and port message is an event on one queue; microtasks drain after each event. A 60 s Jam of 8 people runs in about 140 ms.
+
+- **Peers** (`world.mjs`): each has its own service worker context with fake `chrome` (storage that serializes as JSON, ports, popup messages), its own clock skew, and a tab running `page.js`. The bridge mirrors `content.js`. Workers can be stopped and restarted; tabs reloaded.
+- **Relay** (`relay.mjs`): the real `Room` class on a fake Durable Object. Links are FIFO with random latency. A clean drop closes both ends soon; a silent drop (half-open TCP) loses frames and each end notices only after its own timeout, possibly never. Frames over 64 KB are dropped, as the relay does.
+- **YouTube Music** (`ytm.mjs`): a player that behaves the way it was seen to behave live in this project. `getVideoData` switches before media loads; `video.duration` is NaN until then while `getDuration()` knows the length; some loads stay unstarted (state -1/5, no media) until `playVideo()`; `nextVideo()` with nothing next resets to an unstarted 0:00; the "ended" state lingers; reaching the end on its own triggers YTM's autonav when autoplay is on; Chrome blocks play on a tab until a click; buffering stalls; setting `currentTime` to a non-number throws. Both player bars, keyboard shortcuts, media keys, the progress bar, song clicks and the queue menu are modelled as trusted input; a click page.js does not capture runs YTM's own action. Hidden tabs clamp timers to 1 s unless audible.
+
+The model is not YouTube Music. Behaviour the live site shows that the model does not (ads, real buffering patterns) is covered only by the live layer.
+
+## Invariants (`test/sim/check.mjs`)
+
+Checked every 100 ms of virtual time, and at quiescence:
+
+- **no-exception**: nothing in any page, worker or the relay throws.
+- **no-echo**: every intent has a person behind it (input on that tab shortly before), except the end of a song, the start seed, metadata, and the Host's YTM stepping for the Jam.
+- **input-captured**: no player bar click, shortcut or queue menu reaches YouTube Music directly during a Jam.
+- **liveness**: when the Jam plays, every live tab Chrome does not block is playing it within 10 s.
+- **toast-missing / toast-false-positive**: a blocked tab says "press play" once per write; an unblocked one never does.
+- **drift**: a player that follows a write for 5 s stays within 0.25 s of it.
+- **not-past-end**: a connected Jam never stays "playing" past the song's end for 8 s.
+- **lamport-monotone, version-unique**: versions never go back, and one (v, by) never names two writes.
+- **tombstone-monotone, tombstone-wins**: a removed queue item never comes back.
+- **frame-size**: the relay never drops a frame.
+- **converged**: once left alone, live peers hold the same state, names, chat and presence, and every player follows it.
+
+## Bugs, as properties
+
+Every bug fixed in this project, and every one this work found, has a property that fails on the old code.
+
+| Bug | Fixed in | Property |
+| --- | --- | --- |
+| Miniplayer controls not captured; Guests could not pause, skip or seek | 7958433 | B01 (`sim-controls`) |
+| Shortcuts dead while the miniplayer's progress input had focus | 7958433 | B02 |
+| Empty slider value read as 0 | 7958433 | B03 |
+| Button and keyboard seeks past the end | 7958433 | B04; now also clamped by YTM's metadata length when media is not loaded |
+| Keys typed in the Jam panel (Space on Send) paused or skipped | 7958433, chat review | B05 |
+| One press producing several commands | 0.1.3 | B12 |
+| Seek without a finite time became NaN (found by z3, T8) | this work | B28 |
+| Previous asked the Host's empty YTM history | cf0506b | B06 (`sim-songs`) |
+| Next bounced back to the old song | a12a892 | B08 |
+| Play dropped while the duration was unknown | 0.1.3 | B10 |
+| A pick rolled back while another song loaded; also two quick clicks lost the second (found here) | 0.1.3, this work | B11 |
+| With no queue and Host autoplay off, the Jam stayed "playing" past the end; Play read as Pause | today's report | B19 |
+| A player YTM left unstarted was never told to play | today's report | B20 |
+| A tab Chrome blocks: no hint, and its Play paused everyone | today's report | B21 |
+| YTM's lingering "ended" state stopped a restarted song; Play in the end window sent Pause and restarted the Host's song from 0 (found here) | this work | B22 |
+| The stop at the end was lost when the Host's worker restarted (found by the fuzzer) | this work | B26 |
+| In the last 0.3 s, while still playing, a press restarted the song instead of pausing (found in review) | this work | B30 |
+| Play pressed on a player still loading a song someone just started sent Pause to everyone (found by fast-check) | this work | B31 |
+| Seek-lead learning thrown off by an outside jump; a bound on it then stopped it recovering (found by the fuzzer) | this work | B27 |
+| Concurrent additions lost | 0.1.x | B13 (`sim-state`) |
+| Recovery after a service worker restart; a press while the worker restarted was lost, and a tab could hear "no Jam" before the worker restored it (found here) | c19329b, this work | B14 |
+| People who left stayed in presence; Host end and 30 s absence | f58b4f6, a12a892 | B15 |
+| A half-open connection left a person out for as long as the OS took, up to 15 min (found by the fuzzer) | this work | B23 |
+| A rejoin reused (v, by) for a different write; a peer holding the first ignored the second forever (found by the fuzzer, z3 T3) | this work | B24 |
+| Past ~140 queued songs the state frame passed 64 KB and every later change was dropped (found by probing) | this work | B25 |
+| Names merged by arrival order; a rejoin under a new name could disagree (z3 T5) | this work | B29 |
+| Chat history to late joiners, newest 200, invalid messages | chat review | B16 (`sim-chat-lyrics`) |
+| Lyrics "loading" forever, 429 cached, timeouts | lyrics review | B18 |
+| Indonesian tags, `(official) ft` emptied, LRC stamp overflow (found by fast-check) | lyrics review, this work | `lyrics.test.mjs` |
+| Update check: hash, changed files, manifest last, copies, limits | self-update review | `updater.test.mjs` |
+
+### Do the properties catch their bugs?
+
+A property that also passes on the buggy code proves nothing, so each was run against the bug:
+
+- **Old commits** (`JAM_EXT=<old checkout>/extension npm test`): on `9f1b003` (before this work) B11, B14 and B19-B31 fail; on `2ee3a4e` (before the miniplayer fix) B01, B02, B06 fail; on `7958433` B06 fails. Fixes made before the current design (`a12a892`) cannot run in this harness.
+- **Mutants** (`node --experimental-vm-modules test/sim/mutants.mjs`): copies of today's code with one fix reverted, for fixes that never had a buggy commit (made during review) and for the rest. All 23 are killed (`mutants.mjs` counts a kill only when the named property fails). Several survived at first, and each led to a stronger property: B19 (the repeated "ended" masked a missing stop timer), B14 (the press came after the restarted worker had caught up; acting at once then found a real bug, presses lost during a worker restart), B08 (no concurrent traffic to deliver a stale frame), B22 (the model never kept YTM's "ended" state; it now does either, as seen live), B11 and B27 (their windows are narrow; the properties now aim at them: a first click landing before the second, and YTM moving the player right after a catch-up seek).
+
+`sim-fuzz.test.mjs` is the model-based property over all of it: random Jams of 2-6 people with random networks, browsers and actions, every invariant above.
+
+## Proofs (`test/formal/prove.py`)
+
+Proved: the play register merge is a semilattice (any delivery order and duplicates give the same result); the queue merge is too, tombstones are permanent, and merging a state in pieces equals merging it whole (bounded, 3 ids); one writer's versions strictly increase, so (v, writer) is unique; the per-person name register is a semilattice and a later name wins; `clampShift` stays in range and is idempotent over all doubles; the clock offset error is at most rtt/2 and two peers start within (rttA + rttB)/2; `seekBy` stays inside the song; a write made after merging another always wins; an honest chat message is kept by everyone for a Jam's 12 h.
+
+Counterexamples kept as documentation: T3 and T5 are the designs before their fixes; T4b shows the queue needs one value per id (ids are random UUIDs); T10 shows the chat window edge, unreachable for honest messages by T10b.
