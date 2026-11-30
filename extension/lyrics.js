@@ -10,11 +10,13 @@ const LRC_STAMP = /\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]/g;
 export function cleanTitle(title) {
   const raw = String(title || '').trim();
   if (!raw) return '';
-  const cleaned = raw
+  const untagged = raw
     .replace(PAREN_OR_BRACKET, (full, p, b) => (TAG_KEYWORDS.test(p ?? b) ? '' : full))
-    .replace(TRAILING_FEAT, '')
     .replace(/\s+/g, ' ')
     .trim();
+  // Trimmed first, so a title that is only a feat word ("(Official) ft")
+  // keeps that word: TRAILING_FEAT needs a space before it.
+  const cleaned = untagged.replace(TRAILING_FEAT, '').trim();
   return cleaned || raw;
 }
 
@@ -40,7 +42,7 @@ export function parseLrc(text) {
       const sec = Number(stamp[2]);
       const frac = stamp[3] ? Number(stamp[3]) / (10 ** stamp[3].length) : 0;
       const t = Math.round((min * 60 + sec + frac) * 1000) / 1000;
-      out.push({ t, text: body });
+      if (Number.isFinite(t)) out.push({ t, text: body }); // a 300-digit minute overflows
     }
   }
   return out.sort((a, b) => a.t - b.t);
