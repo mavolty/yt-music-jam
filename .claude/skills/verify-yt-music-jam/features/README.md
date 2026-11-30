@@ -32,5 +32,6 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Jam queue](./jam-queue.md): "Add to queue" and "Play next", the Jam panel, play now, remove, Next playing the queue.
 - [Chat](./chat.md): Chat tab in the Jam panel, live messages, unread badge and toasts, keyboard isolation, and history sync on join/reconnect.
 - [Lyrics](./lyrics.md): Lyrics tab in the Jam panel, Synced lyrics highlight and auto-scroll, LRCLIB/YouTube Music fallback chain, and shared timing shift.
-- [Picking songs and autoplay](./song-change.md): picking a song in YouTube Music switches everyone; at song end the Host's autoplay picks.
+- [Picking songs and autoplay](./song-change.md): picking a song in YouTube Music switches everyone; at song end the Host's autoplay picks, or the Jam stops when there is nothing next; stuck players get told to play.
+- [Connection loss and random use](./connection.md): the heartbeat after a silent drop, catching up after a cut, and the live random fuzzer (`scripts/fuzz-live.mjs`).
 - [Self-update](./self-update.md): the ↑ badge, the Update page, the folder grant, and one-click updates from GitHub (its own driver, `scripts/update-drive.mjs`).
