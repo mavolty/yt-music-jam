@@ -14,19 +14,31 @@
   const TICK = 100;
   const SEEK_THRESHOLD = 0.2;
   const SEEK_COOLDOWN = 1500;
+  const SEEK_LEARN_STEP = 0.3; // most one seek's miss may move the learned lead (s, before damping)
   const DEADBAND = 0.012;
   const MAX_NUDGE = 0.05;
   const END_HOLD = 0.3;
+  const END_GRACE = 5; // seconds before the end in which YTM's "ended" state counts
+  const ENDED_AGAIN = 6000; // ms held at the end before reporting it again
   const PICK_WINDOW = 6000;
+  const BLOCKED_AFTER = 4000;
 
   let target = null; // shared playback target, null when not in a Jam
   let offset = 0; // server clock - local clock, ms
   let role = null;
   let loading = null; // { videoId, since } navigation we started
   let reported = null; // { videoId, since } song change sent to the session
-  let picked = null; // { videoId|null, since } user navigated to a song
+  // Songs the person navigated to lately, oldest first: { videoId|null, since }
+  // (null: the session asked for a step). Every one counts, not just the last:
+  // clicking A then B quickly lands A first, and treating A as not chosen
+  // would reload the Jam's song and cancel B on its way.
+  let picks = [];
+  const pick = videoId => { picks = [...picks.filter(p => Date.now() - p.since < PICK_WINDOW), { videoId, since: Date.now() }]; };
   let lastId = null;
-  let endedFor = null;
+  let endedFor = null; // write (see writeKey) we already reported the end of
+  let endedAt = 0;
+  let blockedFor = null; // write we already showed the "not starting" toast for
+  let stuck = null; // { key, since }: this player has not followed that write
   let scrubbing = false;
   let seekAt = 0;
   let seekLead = 0.15; // learned: how far ahead to seek so playback lands on time
@@ -39,6 +51,8 @@
   const toast = text => send({ type: 'toast', text });
   const log = (...args) => console.debug('[jam]', ...args);
   const active = () => Boolean(target?.videoId);
+  // A write is named by (v, by): two peers can write the same v at once.
+  const writeKey = play => `${play.v}|${play.by}|${play.videoId}`;
   const inPath = (event, selector) => event.composedPath().some(node => node instanceof Element && node.matches(selector));
   const findInPath = (event, selector) => event.composedPath().find(node => node instanceof Element && node.matches(selector));
 
@@ -93,6 +107,15 @@
     settled = false;
   }
 
+  // The media element knows the length once media loads; YTM's API knows it
+  // from the song's metadata before that (a cued, reset or blocked player).
+  function songLength() {
+    const media = video()?.duration;
+    if (Number.isFinite(media) && media > 0) return media;
+    const meta = player()?.getDuration?.();
+    return Number.isFinite(meta) && meta > 0 ? meta : 0;
+  }
+
   const rawPlay = () => player()?.playVideo?.();
   const rawPause = () => player()?.pauseVideo?.();
 
@@ -110,6 +133,7 @@
     const v = video();
     const id = currentId();
     if (adShowing()) return;
+    if (!target.playing || (v && !v.paused)) stuck = null;
 
     if (id !== target.videoId) {
       if (id && id !== lastId) noticeSongChange(id);
@@ -122,7 +146,16 @@
     lastId = id;
     loading = null;
     reported = null;
-    if (!v || v.readyState < 2 || scrubbing) return;
+    if (scrubbing) return;
+    if (!v || v.readyState < 2) {
+      // YTM can leave a loaded song unstarted (after a queue runs out, or
+      // when Chrome blocks autoplay); it only fetches media once told to play.
+      // Not at the song's end, though: that is where the session decides.
+      const len = songLength();
+      if (target.playing && len && expectedPos() > len - END_HOLD) return holdAtEnd(id, len);
+      if (target.playing && serverNow() >= target.at && (!v || v.paused)) kick();
+      return;
+    }
 
     const dur = Number.isFinite(v.duration) ? v.duration : 0;
     if (!target.playing) {
@@ -134,16 +167,9 @@
 
     const now = serverNow();
     const expected = expectedPos(now);
-    if (dur && (expected > dur - END_HOLD || playerState() === 0)) {
-      // Hold at the end so the session picks what comes next, not each YTM.
-      if (!v.paused) rawPause();
-      if (endedFor !== target.v) {
-        endedFor = target.v;
-        log('ended', id, expected.toFixed(2), dur);
-        intent({ kind: 'ended' });
-      }
-      return;
-    }
+    // YTM's "ended" state lingers after the Jam restarts a song that ended
+    // (Play or Previous), so it only counts near the end of the song.
+    if (dur && (expected > dur - END_HOLD || (playerState() === 0 && expected > dur - END_GRACE))) return holdAtEnd(id, dur);
 
     if (now < target.at) {
       // Start barrier: wait paused at the start position, start on the beat.
@@ -155,16 +181,20 @@
 
     if (v.paused || playerState() === 2) {
       if (Math.abs(v.currentTime - expected) > 0.15) seek(expected + seekLead);
-      rawPlay();
+      kick();
       return;
     }
     if (v.seeking || playerState() === 3) return; // buffering; judge once it plays
 
     const error = v.currentTime - expected;
     if (seekAt && !settled) {
-      // First clean reading after our seek: learn how far off it landed.
+      // First clean reading after our seek: learn how far off it landed. Each
+      // step is bounded: a big miss can also mean something else moved the
+      // player (a stall, YTM resetting it), and one such reading must not
+      // throw the lead off; repeated misses still pull it all the way.
       settled = true;
-      seekLead = Math.min(1.5, Math.max(0, seekLead - error * 0.7));
+      const miss = Math.max(-SEEK_LEARN_STEP, Math.min(SEEK_LEARN_STEP, error));
+      seekLead = Math.min(1.5, Math.max(0, seekLead - miss * 0.7));
       smoothed = error;
     }
     smoothed = smoothed * 0.7 + error * 0.3; // currentTime jitters by ~20 ms
@@ -172,7 +202,9 @@
 
     // Right after a change a quick re-seek is unnoticeable; later, prefer nudging.
     const threshold = now - target.at < 4000 ? 0.08 : SEEK_THRESHOLD;
-    if (Math.abs(smoothed) > threshold && Date.now() - seekAt > SEEK_COOLDOWN) {
+    // The cooldown lets a seek settle before judging it; a jump over a second
+    // is not settling noise (seeking readings are skipped above).
+    if (Math.abs(smoothed) > threshold && (Date.now() - seekAt > SEEK_COOLDOWN || Math.abs(error) > 1)) {
       seek(expected + seekLead);
       setRate(1);
     } else if (Math.abs(smoothed) < DEADBAND) {
@@ -182,11 +214,45 @@
     }
   }
 
+  // Hold at the end so the session picks what comes next, not each YTM.
+  function holdAtEnd(id, dur) {
+    const v = video();
+    if (v && !v.paused) rawPause();
+    if (endedFor !== writeKey(target)) {
+      endedFor = writeKey(target);
+      endedAt = Date.now();
+      log('ended', id, expectedPos().toFixed(2), dur);
+      intent({ kind: 'ended' });
+    } else if (Date.now() - endedAt > ENDED_AGAIN) {
+      // Still held here: the session's answer was lost (its worker restarted,
+      // or the port was down). Ask again; the session will not step twice.
+      endedAt = Date.now();
+      intent({ kind: 'ended', again: true });
+    }
+  }
+
+  // Ask YTM to play. If it stays paused for seconds, Chrome likely blocked
+  // autoplay (no click on this page yet): say so once. Pressing play, or any
+  // click on the page, unblocks it and the next kick succeeds.
+  function kick() {
+    rawPlay();
+    if (video() && !video().paused) return void (stuck = null); // it took
+    const key = writeKey(target);
+    if (stuck?.key !== key) stuck = { key, since: Date.now() };
+    if (blockedFor !== key && Date.now() - stuck.since > BLOCKED_AFTER) {
+      blockedFor = key;
+      log('still paused after start', target.videoId);
+      toast('Music not starting on this tab? Press play.');
+    }
+  }
+
   function noticeSongChange(id) {
     if (reported?.videoId === id || loading?.videoId === id) return;
     if (loading && Date.now() - loading.since < 1500) return; // our navigation is still settling
-    const userPicked = picked && Date.now() - picked.since < PICK_WINDOW && (!picked.videoId || picked.videoId === id);
-    picked = null;
+    const recent = picks.filter(p => Date.now() - p.since < PICK_WINDOW);
+    const match = recent.findIndex(p => !p.videoId || p.videoId === id);
+    const userPicked = match >= 0;
+    picks = userPicked ? recent.slice(match + 1) : recent; // later picks may still land
     if (!userPicked && role !== 'host') return; // guests follow the host's autoplay
     log('song change', id, userPicked ? 'picked' : 'auto');
     reported = { videoId: id, since: Date.now() };
@@ -227,14 +293,29 @@
   // Keeps seeks inside the song; a target past the end makes reconcile
   // re-seek on every tick while paused.
   function seekBy(delta) {
-    const dur = video()?.duration;
+    const dur = songLength();
     const end = Number.isFinite(dur) && dur > 1 ? dur - 1 : Infinity;
     intent({ kind: 'seek', pos: Math.min(end, Math.max(0, expectedPos() + delta)) });
   }
 
+  // The button shows this player's state, so pressing play on a player that
+  // is stuck while the Jam plays means "let me hear it", not "pause everyone".
+  // Playing here, inside the click, also satisfies Chrome's autoplay rule.
   function togglePlay() {
-    const pos = video()?.currentTime;
-    intent({ kind: target.playing ? 'pause' : 'play', pos });
+    const v = video();
+    const dur = songLength();
+    if (target.playing && dur && expectedPos() > dur - END_HOLD && (!v || v.paused)) {
+      intent({ kind: 'play', pos: 0 }); // held at the end: Play restarts it, as in YTM
+      return;
+    }
+    if (target.playing && v?.paused) {
+      // The Jam plays but this player does not, so its button shows Play.
+      // Still starting (a new song loading, the start barrier): it is about
+      // to play anyway. Stuck past that: play it here.
+      if (serverNow() > target.at + 1000) rawPlay();
+      return;
+    }
+    intent({ kind: target.playing ? 'pause' : 'play', pos: v?.currentTime });
   }
 
   addEventListener('click', event => {
@@ -330,7 +411,7 @@
       try {
         const command = endpoint?.toCommand?.() || endpoint;
         const watch = command?.watchEndpoint;
-        if (watch && active() && watch.videoId !== loading?.videoId) picked = { videoId: watch.videoId || null, since: Date.now() };
+        if (watch && active() && watch.videoId !== loading?.videoId) pick(watch.videoId || null);
       } catch {}
       return original.call(this, endpoint, ...rest);
     };
@@ -557,11 +638,11 @@
       offset = message.offset ?? offset;
       role = message.role;
       if (!target) setRate(1);
-      if (target && previous?.v !== target.v) endedFor = null;
+      if (target && (!previous || writeKey(previous) !== writeKey(target))) endedFor = null;
       reconcile();
     } else if (message.type === 'native') {
       log('native', message.cmd);
-      picked = { videoId: null, since: Date.now() }; // the session asked for this step
+      pick(null); // the session asked for this step
       if (message.cmd === 'next') player()?.nextVideo?.();
       else player()?.previousVideo?.();
     } else if (message.type === 'seed') {

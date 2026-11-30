@@ -6,7 +6,7 @@ Listen to YouTube Music together, in sync, like Spotify Jam. Up to 8 people use 
 - Everyone controls everything: play, pause, seek, next, previous, picking a song. This works on both of YouTube Music's player bars (the classic one and the newer miniplayer).
 - Previous within the first 3 s of a song goes back to the song the Jam played before; later it restarts the song.
 - "Add to queue" and "Play next" put songs in a shared Jam queue, showing who added them.
-- When the queue is empty, the host's autoplay picks the next song.
+- When the queue is empty, the host's autoplay picks the next song. If the host's autoplay is off, the Jam stops at the start of the song, and anyone's Play starts it again for everyone.
 - The Jam panel has a Chat tab and a Lyrics tab with lyrics highlighted line by line as the song plays.
 - When the host ends the Jam or is gone for 30 s, the Jam ends for everyone.
 
@@ -29,6 +29,7 @@ music.youtube.com tab                         Cloudflare
 - **Chat** messages travel as their own encrypted frames, not inside the state. Each browser keeps the newest 200 and resends them when someone joins or reconnects.
 - **Lyrics** come from [LRCLIB](https://lrclib.net) and YouTube Music itself, in this order: LRCLIB synced lyrics of the same length, YouTube Music's timed lyrics, LRCLIB synced lyrics of another version (marked "Timing approximate", with −/+ buttons that shift it for the whole Jam), YouTube Music's plain lyrics, LRCLIB plain lyrics. The highlight reads your player's position every frame, so it follows pause, seek and sync corrections. Each browser sends the song's title, artist and length to lrclib.net; nothing else leaves the Jam.
 - **Sync.** Both browsers measure their offset to the relay clock. Every playback change carries the server time it takes effect, and starts wait for that moment. Small drift is corrected by nudging playback speed up to ±5%, with pitch preserved. Gaps over 200 ms trigger a seek, and the extension learns how far ahead to seek on your machine.
+- **Connections heal.** Every frame from the relay counts as a sign of life; with pongs every 5 s, 15 s of silence means the connection died without anyone noticing (a dropped Wi-Fi path), so the extension reconnects and catches up. Large states go out in pieces so a long queue never passes the relay's 64 KB frame limit.
 - **End to end encrypted.** AES-GCM with a key derived from the code. The relay only sees ciphertext.
 
 ## Install
@@ -63,7 +64,15 @@ CLOUDFLARE_API_TOKEN=... npm run deploy   # token from the "Edit Cloudflare Work
 
 ## Test
 
-The tests are end to end only: two Chromium profiles with the extension, a local relay and the real YouTube Music.
+```sh
+npm test             # property tests: every fixed bug, over simulated Jams of 2-8 people (~30 s)
+npm run prove        # z3 proofs of the merge, clock and bound invariants
+npm run explore -- 3000 42   # 3000 random Jams, tallying any broken invariant
+```
+
+`npm test` runs the real `background.js`, `page.js` and relay on virtual time against a fake YouTube Music that reproduces the player's quirks seen live, with random clocks, networks, worker restarts and people. See [test/README.md](test/README.md) for the invariants, the bug-to-property table and the proofs.
+
+End to end, with two Chromium profiles, a local relay and the real YouTube Music:
 
 ```sh
 npm run relay        # local relay on :8797, in another terminal

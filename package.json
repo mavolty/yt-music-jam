@@ -8,9 +8,13 @@
     "relay": "wrangler dev --local --port 8797",
     "deploy": "wrangler deploy",
     "e2e": "node e2e/run.mjs",
-    "pack": "zip -qr yt-music-jam.zip extension"
+    "pack": "zip -qr yt-music-jam.zip extension",
+    "test": "node --experimental-vm-modules --no-warnings --test test/props/",
+    "explore": "node --experimental-vm-modules --no-warnings test/sim/explore.mjs",
+    "prove": "python3 test/formal/prove.py"
   },
   "devDependencies": {
+    "fast-check": "4.10.3",
     "playwright": "1.64.0",
     "wrangler": "4.148.0"
   }

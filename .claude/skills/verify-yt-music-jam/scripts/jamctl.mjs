@@ -225,6 +225,7 @@ async function daemon() {
       videoId: player?.getVideoData?.()?.video_id || null,
       t: v ? Number(v.currentTime.toFixed(3)) : null,
       paused: v ? v.paused : null,
+      duration: v && Number.isFinite(v.duration) ? v.duration : null,
       rate: v?.playbackRate,
       playerState: player?.getPlayerState?.(),
       ad: Boolean(player?.classList.contains('ad-showing')),
@@ -450,6 +451,8 @@ async function daemon() {
       return { path };
     },
     async eval({ who, js }) { return profiles[who].page.evaluate(js); },
+    // Cut or restore one profile's network (pages and the extension worker).
+    async offline({ who, on }) { const off = on === true || on === 'true'; await profiles[who].context.setOffline(off); return { who, offline: off }; },
     async drift({ samples = 20, gap = 200 }) {
       const diffs = [];
       for (let i = 0; i < samples; i++) {
@@ -518,6 +521,7 @@ const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest
   panel-key --who A|B --target input|send|tab-queue|tab-chat|tab-lyrics --key " "   real key press on a panel element
   shot --who A|B --name label [--popup true]   screenshot into the evidence dir
   eval --who A|B --js "<expression>"           evaluate in the YTM page (read-only checks)
+  offline --who A|B --on true|false            cut or restore that profile's network
   drift [--samples 20]             A/B position difference while both play the same song`;
 
 const camel = s => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());

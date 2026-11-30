@@ -22,6 +22,20 @@ function toPage(message) {
   document.dispatchEvent(new CustomEvent(TO_PAGE, { detail: JSON.stringify(message) }));
 }
 
+// Messages the page sent while the service worker was restarting; a press
+// in that moment would otherwise be lost.
+// Only fresh ones are delivered: a press from long ago must not land now.
+const outbox = []; // { message, at }
+const OUTBOX_MAX_AGE = 10000;
+
+function post(message) {
+  try {
+    if (port) return port.postMessage(message), true;
+  } catch {} // disconnected, and onDisconnect has not run yet
+  if (outbox.length < 50) outbox.push({ message, at: Date.now() });
+  return false;
+}
+
 function connect() {
   port = chrome.runtime.connect({ name: 'ytm-jam' });
   port.onMessage.addListener(message => {
@@ -35,12 +49,13 @@ function connect() {
     setTimeout(connect, 200); // service worker restarted
   });
   port.postMessage({ type: 'hello' });
+  for (const { message, at } of outbox.splice(0)) if (Date.now() - at < OUTBOX_MAX_AGE) post(message);
 }
 
 document.addEventListener(FROM_PAGE, event => {
   const message = JSON.parse(event.detail);
   if (message.type === 'toast') return toast(message.text);
-  port?.postMessage(message);
+  post(message);
 });
 
 connect();
@@ -364,12 +379,12 @@ chatForm.addEventListener('submit', event => {
   const text = chatInput.value.trim();
   if (!text || text.length > 500) return;
   chatInput.value = '';
-  port?.postMessage({ type: 'chat', text });
+  post({ type: 'chat', text });
 });
 
 function sendShift(delta) {
   if (!jam || jam.status === 'ended' || !lyricsData?.videoId) return;
-  port?.postMessage({ type: 'lyrics-shift', videoId: lyricsData.videoId, delta });
+  post({ type: 'lyrics-shift', videoId: lyricsData.videoId, delta });
 }
 
 shiftMinusBtn.addEventListener('click', () => sendShift(-0.25));
@@ -736,7 +751,7 @@ function render(next) {
 }
 
 function intent(value) {
-  port?.postMessage({ type: 'intent', intent: value });
+  post({ type: 'intent', intent: value });
 }
 
 function toast(text, duration = 2600) {

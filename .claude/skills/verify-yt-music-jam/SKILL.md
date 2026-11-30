@@ -59,6 +59,7 @@ Every command prints JSON. `--who A|B` picks the profile. A is the Host by conve
 | Position difference A vs B | `$J drift --samples 20` |
 | Popup status / leave / end | `$J status --who B`, `$J leave --who A` |
 | Read-only page check | `$J eval --who B --js "document.querySelector('video').currentTime"` |
+| Cut / restore one profile's network | `$J offline --who B --on true\|false` |
 
 `click`, `seek`, `key`, `queue-add`, `queue-act`, `chat-send` and `pick` are real trusted mouse and keyboard input, the same path a user takes. `eval` is for reading state; never use it to call the extension's internals or YouTube's player API to cause the behavior you are proving (the only exception is starting playback on A before a Jam, which stands in for the user pressing play).
 
@@ -88,4 +89,6 @@ Stops the daemon's process group (both browsers) and the relay it started, delet
 - `scripts/update-drive.mjs` (executable). Drives the self-update end to end against GitHub under `xvfb-run`; see `features/self-update.md`.
 - `scripts/xtype.py`, `scripts/xshot.py` (executable). Type and click into whatever X window has focus (XTest), and screenshot the X screen; used for the system folder dialog and Chrome's prompts, which Playwright cannot reach.
 - `scripts/lyrics-check.mjs` (executable). Runs pure unit checks for `extension/lyrics.js`.
+- `scripts/fuzz-live.mjs` (executable). Random real input on a live pair with the Jam's invariants checked after every step; see `features/connection.md`.
+- `test/` at the repo root holds the deterministic simulator of whole Jams, the property tests for every fixed bug, and the z3 proofs (`npm test`, `npm run prove`; see `test/README.md`). Use it to reproduce timing bugs the live pair cannot (worker restarts, half-open sockets, 8 people) before proving the fix live here.
 - The older `npm run e2e` (needs `npm run relay` in another terminal) is a scripted regression of the classic player bar only; prefer jamctl for proofs.
