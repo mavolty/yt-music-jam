@@ -550,8 +550,12 @@ function sendChatHistory() {
 
 async function send(message) {
   const session = mySession();
-  if (!session || ws?.readyState !== WebSocket.OPEN) return;
-  ws.send(await seal(session, message));
+  const socket = ws;
+  const gen = wsGeneration;
+  if (!session || socket?.readyState !== WebSocket.OPEN) return;
+  const frame = await seal(session, message);
+  if (gen !== wsGeneration || ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(frame);
 }
 
 // The relay drops frames over 64 KB, and a long queue alone passes that
@@ -589,10 +593,12 @@ function connect(session, attempt) {
   const gen = ++wsGeneration;
   ws?.close(); // a silent drop abandons its socket; leaving closed it already
   clearInterval(pingTimer);
+  peers = [];
   conn.go(conn.is('joining') ? 'ready' : conn.is('live') ? 'silent' : 'retry', { session, attempt, gen });
   const relay = session.relay || RELAY;
   const socket = new WebSocket(`${relay.replace(/^http/, 'ws')}/rooms/${session.roomId}?role=${session.role}&peer=${session.peer}`);
   ws = socket;
+  pushQueue();
   notify();
 
   socket.onopen = () => {
@@ -604,6 +610,7 @@ function connect(session, attempt) {
     send({ t: 'hello' });
     broadcast();
     sendChatHistory();
+    pushQueue();
     notify();
   };
 
@@ -637,6 +644,7 @@ function connect(session, attempt) {
       if (conn.is('backoff') && conn.data.timer === timer) connect(session, nextAttempt);
     }, RECONNECT_MS[Math.min(nextAttempt - 1, RECONNECT_MS.length - 1)]);
     conn.go('close', { session, attempt: nextAttempt, timer });
+    pushQueue();
     notify();
   };
 }
@@ -884,6 +892,7 @@ function startLyricsFind(videoId) {
 
 function startLyricsAsk(videoId, epoch) {
   if (!lyrics.is('finding') || lyrics.data.epoch !== epoch) return;
+  if (!port) { clearLyrics(); return; }
   lyricsGo('title', { videoId, epoch });
   requestYtmLyrics(videoId).then(ytm => {
     if (!lyrics.is('asking') || lyrics.data.epoch !== epoch) return;
@@ -937,6 +946,11 @@ function syncLyrics() {
     pushLyrics();
     return;
   }
+  if (lyrics.is('ready') && lyrics.data.videoId === videoId) {
+    pushLyrics();
+    return;
+  }
+  if (!port) return;
   // A different song, an uncacheable answer from last time, or nothing:
   // start over from the beginning.
   startLyricsFind(videoId);
@@ -984,7 +998,10 @@ function pushChat(live = []) {
 
 chrome.runtime.onConnect.addListener(newPort => {
   if (newPort.name !== 'ytm-jam') return;
-  if (port) sendPage({ type: 'target', play: null, role: null });
+  if (port) {
+    sendPage({ type: 'target', play: null, role: null });
+    flushYtmWaiters(); // the replaced tab's answers are ignored once port moves on
+  }
   port = newPort;
   metaAsked.clear(); // a new tab: its page has not been asked anything
   // A tab can reconnect before a restarted worker has restored the Jam, and
@@ -1035,6 +1052,7 @@ async function begin(code, role, name) {
   state.names[peer] = name;
   state.nameAt[peer] = Date.now();
   chat = new Map();
+  lastChatAt = 0;
   lamport = 0;
   writer = crypto.randomUUID();
   connect({ code, role, name, peer, roomId, key, relay: stored.relay }, 0);
@@ -1049,9 +1067,10 @@ async function begin(code, role, name) {
 // The relay ended or refused the room. What the popup still shows stays
 // (code, role, name, why); nothing else does.
 function end(reason) {
-  if (!conn.is('connecting', 'live', 'backoff')) return;
+  if (!conn.is('live')) return;
   closeSocket();
   chat = new Map();
+  lastChatAt = 0;
   clearLyrics();
   endOfSongReset();
   const { code, role, name, peer } = conn.data.session;
@@ -1075,6 +1094,7 @@ function leaveNow() {
   if (!conn.is('idle')) conn.go('leave');
   state = emptyState();
   chat = new Map();
+  lastChatAt = 0;
   clearLyrics();
   endOfSongReset();
   pushTarget();
@@ -1102,10 +1122,13 @@ async function restore() {
   if (!jam || !conn.is('idle')) return;
   const { key } = await deriveRoom(jam.session.code);
   if (!conn.is('idle')) return;
-  conn.go('begin', { req: 0 }); // req 0: no popup begin can carry it
+  const { code, role, name } = jam.session;
+  conn.go('begin', { code, role, name, req: 0 }); // req 0: no popup begin can carry it
   state = { ...emptyState(), ...jam.state };
   chat = new Map();
   if (Array.isArray(jamChat)) mergeChat(jamChat);
+  lastChatAt = 0;
+  for (const m of chat.values()) if (m.by === jam.session.peer) lastChatAt = Math.max(lastChatAt, m.at);
   lamport = jam.lamport;
   connect({ ...jam.session, key }, 0);
   pushTarget();
@@ -1123,7 +1146,7 @@ function statusOf() {
 
 function snapshot() {
   const session = mySession();
-  const shown = conn.is('ended') ? conn.data : {};
+  const shown = conn.is('joining', 'ended') ? conn.data : {};
   return {
     status: statusOf(),
     endedReason: conn.is('ended') ? conn.data.reason : '',
@@ -1156,25 +1179,24 @@ async function refreshUpdate() {
   if (updateCheck.is('checking')) return updateJob; // join the check in flight
   updateCheck.go('check');
   const job = (async () => {
-    const { update: last } = await chrome.storage.local.get('update');
-    let update;
     try {
-      const { state, changed, checkedAt } = await checkForUpdate();
-      update = { state, count: changed.length, checkedAt };
-    } catch (error) {
-      update = { ...(last || { state: 'current', count: 0 }), error: error.message, checkedAt: Date.now() };
-    }
-    await chrome.storage.local.set({ update });
-    await showBadge(update);
-    return update;
-  })();
-  updateJob = job;
-  job.finally(() => {
-    if (updateJob === job) {
+      const { update: last } = await chrome.storage.local.get('update');
+      let update;
+      try {
+        const { state, changed, checkedAt } = await checkForUpdate();
+        update = { state, count: changed.length, checkedAt };
+      } catch (error) {
+        update = { ...(last || { state: 'current', count: 0 }), error: error.message, checkedAt: Date.now() };
+      }
+      await chrome.storage.local.set({ update });
+      await showBadge(update);
+      return update;
+    } finally {
       updateJob = null;
       if (updateCheck.is('checking')) updateCheck.go('settle', { update: null });
     }
-  });
+  })();
+  if (updateCheck.is('checking')) updateJob = job;
   return job;
 }
 
@@ -1184,25 +1206,25 @@ chrome.storage.local.get('update').then(({ update }) => showBadge(update));
 // The service worker starts often; creating the alarm again would restart
 // its clock each time, so create it only once.
 chrome.alarms.get('update-check').then(alarm => alarm || chrome.alarms.create('update-check', { delayInMinutes: 1, periodInMinutes: UPDATE_EVERY_MIN }));
-chrome.alarms.onAlarm.addListener(alarm => alarm.name === 'update-check' && refreshUpdate());
+chrome.alarms.onAlarm.addListener(alarm => alarm.name === 'update-check' && refreshUpdate().catch(() => {}));
 
 // After an update or reload the content scripts in open YouTube Music tabs
 // are cut off from the new extension; reloading the tabs brings new ones in.
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   if (reason !== 'update') return;
   for (const tab of await chrome.tabs.query({ url: 'https://music.youtube.com/*' })) chrome.tabs.reload(tab.id);
-  refreshUpdate();
+  refreshUpdate().catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   if (message.type === 'check-update') {
-    refreshUpdate().then(reply);
+    refreshUpdate().then(reply, error => reply({ error: error?.message || 'Update check failed' }));
     return true;
   }
   if (message.type === 'reload-after-update') {
     // Leave properly first: a Host that just vanished would strand Guests
     // for the relay's 30 s grace instead of ending the Jam at once.
-    leave().finally(() => chrome.runtime.reload());
+    restoring.then(() => leave()).finally(() => chrome.runtime.reload());
     return false;
   }
   (async () => {

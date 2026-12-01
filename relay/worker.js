@@ -12,15 +12,15 @@ const MAX_FRAME = 64 * 1024;
 
 // A room's life. HOST_CONNECT/GUEST_CONNECT are WebSocket upgrades, HOST_LEFT
 // the last host socket closing, HOST_END the host's end frame, ALARM the
-// object's single alarm. `ended` is terminal: knocks on the tombstone are
-// refused without the machine hearing of it, so a refusal it reports always
-// means a bug. The facts live in the same storage keys the previous release
-// wrote ('meta', plus 'hostGoneAt' while the host is away), so a room that
-// was live before an update keeps working and a rollback reads the same.
+// object's single alarm. Refused knocks (missing, taken, full, ended) never
+// reach the machine, so a refusal it reports always means a bug. The facts
+// live in the same storage keys the previous release wrote ('meta', plus
+// 'hostGoneAt' while the host is away), so a room that was live before an
+// update keeps working and a rollback reads the same.
 const ROOM_MACHINE = {
-  empty: { HOST_CONNECT: 'active', GUEST_CONNECT: 'empty' },
+  empty: { HOST_CONNECT: 'active' },
   active: { HOST_CONNECT: 'active', GUEST_CONNECT: 'active', HOST_LEFT: 'hostAway', HOST_END: 'ended', ALARM: 'ended' },
-  hostAway: { HOST_CONNECT: 'active', GUEST_CONNECT: 'hostAway', ALARM: 'ended' },
+  hostAway: { HOST_CONNECT: 'active', GUEST_CONNECT: 'hostAway', HOST_END: 'ended', ALARM: 'ended' },
   ended: {}
 };
 
@@ -49,8 +49,8 @@ export class Room {
         this.room.go('HOST_CONNECT', { host: meta.host, expires: meta.expires });
         if (meta.ended) this.room.go('HOST_END', { ...this.room.data });
         else if (hostGoneAt) this.room.go('HOST_LEFT', { ...this.room.data, hostGoneAt });
+        await this.syncAlarm();
       }
-      await this.syncAlarm();
     });
   }
 
@@ -63,6 +63,7 @@ export class Room {
     const due = state === 'active' ? data.expires
       : state === 'hostAway' ? Math.min(data.expires, data.hostGoneAt + HOST_GRACE)
       : null;
+    if (await this.state.storage.getAlarm() === due) return;
     if (due !== null) await this.state.storage.setAlarm(due);
     else await this.state.storage.deleteAlarm();
   }
@@ -72,7 +73,7 @@ export class Room {
     const { state, data } = this.room;
     if (state === 'empty') return; // a room record is born with its host
     if (state === 'ended') {
-      await this.state.storage.deleteAll();
+      await this.state.storage.delete('hostGoneAt');
       await this.state.storage.put('meta', { ...data, ended: true });
       return;
     }
@@ -102,23 +103,33 @@ export class Room {
     // can only be a moment late.
     if (!wasEnded && !this.room.is('empty') && now >= this.room.data.expires) {
       this.room.go('ALARM', { host: this.room.data.host, expires: this.room.data.expires });
-      await this.persist();
-      await this.syncAlarm();
+      await this.end();
     }
     if (this.room.is('ended')) return refuse(wasEnded ? 'ended' : 'expired');
 
     if (role === 'host') {
       if (!this.room.is('empty') && this.room.data.host !== peer) return refuse('taken');
-      this.room.go('HOST_CONNECT', this.room.is('empty') ? { host: peer, expires: now + ROOM_TTL } : this.room.data);
-    } else {
-      this.room.go('GUEST_CONNECT', this.room.data);
-      if (this.room.is('empty')) return refuse('missing');
+    } else if (this.room.is('empty')) {
+      return refuse('missing');
     }
 
-    const others = this.state.getWebSockets().filter(ws => this.tag(ws).peer !== peer);
+    const others = this.liveSockets().filter(ws => this.tag(ws).peer !== peer);
     if (others.length >= MAX_PEERS) return refuse('full');
-    // A peer that reconnects replaces its own stale socket.
-    for (const ws of this.state.getWebSockets()) if (this.tag(ws).peer === peer) ws.close(4001, 'replaced');
+
+    if (role === 'host') {
+      const expires = this.room.is('empty') ? now + ROOM_TTL : this.room.data.expires;
+      this.room.go('HOST_CONNECT', { host: peer, expires });
+    } else {
+      this.room.go('GUEST_CONNECT', this.room.data);
+    }
+
+    // A peer that reconnects replaces its own stale socket; mark it so it is
+    // ignored while CLOSING in getWebSockets().
+    for (const ws of this.liveSockets()) {
+      if (this.tag(ws).peer !== peer) continue;
+      ws.serializeAttachment({ ...this.tag(ws), replaced: true });
+      ws.close(4001, 'replaced');
+    }
 
     const [client, server] = Object.values(new WebSocketPair());
     this.state.acceptWebSocket(server);
@@ -133,8 +144,12 @@ export class Room {
     return ws.deserializeAttachment() || {};
   }
 
+  liveSockets(leaving) {
+    return this.state.getWebSockets().filter(ws => ws !== leaving && !this.tag(ws).replaced);
+  }
+
   presence(leaving) {
-    const sockets = this.state.getWebSockets().filter(ws => ws !== leaving);
+    const sockets = this.liveSockets(leaving);
     const frame = JSON.stringify({ t: 'peers', peers: sockets.map(ws => this.tag(ws)) });
     for (const ws of sockets) {
       try { ws.send(frame); } catch {}
@@ -149,16 +164,15 @@ export class Room {
       ws.send(`{"t":"pong","c":${Number(c)},"s":${Date.now()}}`);
       return;
     }
+    if (this.room.is('ended')) return;
     if (data === '{"t":"end"}') {
-      // The host ends the room for everyone. A late end frame for a room
-      // that already ended (it outran its sender's close) is nothing.
-      if (this.tag(ws).role === 'host' && !this.room.is('ended')) {
-        this.room.go('HOST_END', { host: this.room.data.host, expires: this.room.data.expires });
+      // The host ends the room for everyone.
+      if (this.tag(ws).role === 'host' && this.room.go('HOST_END', { host: this.room.data.host, expires: this.room.data.expires })) {
         await this.end();
       }
       return;
     }
-    for (const peer of this.state.getWebSockets()) if (peer !== ws) peer.send(data);
+    for (const peer of this.liveSockets(ws)) peer.send(data);
   }
 
   async webSocketClose(ws) {
@@ -170,8 +184,9 @@ export class Room {
   }
 
   async left(ws) {
-    const { role, peer } = this.tag(ws);
-    const stillHere = this.state.getWebSockets().some(other => other !== ws && this.tag(other).peer === peer);
+    const { role, peer, replaced } = this.tag(ws);
+    if (replaced) return;
+    const stillHere = this.liveSockets(ws).some(other => this.tag(other).peer === peer);
     // The last host socket is gone: hold the room open a short grace for the
     // host's browser to reconnect. Only `active` listens: a host socket
     // closing while the grace is already running must not push the deadline
@@ -181,7 +196,7 @@ export class Room {
       await this.persist();
       await this.syncAlarm();
     }
-    this.presence(ws);
+    if (!this.room.is('ended')) this.presence(ws);
   }
 
   async alarm() {
@@ -196,9 +211,9 @@ export class Room {
   async end() {
     await this.persist(); // the tombstone, and nothing else
     await this.syncAlarm(); // an ended room wakes nobody
-    for (const ws of this.state.getWebSockets()) {
-      ws.send('{"t":"ended"}');
-      ws.close(4002, 'ended');
+    for (const ws of this.liveSockets()) {
+      try { ws.send('{"t":"ended"}'); } catch {}
+      try { ws.close(4002, 'ended'); } catch {}
     }
   }
 }

@@ -81,7 +81,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
         onConnect: event(), onMessage: event(), onInstalled: event(),
         sendMessage: async () => undefined,
         getURL: p => `chrome-extension://sim/${p}`,
-        reload() {}
+        reload() { peer.reloads.push(sim.now); }
       },
       alarms: { get: async () => ({ name: 'update-check' }), create() {}, onAlarm: event() },
       action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
@@ -212,7 +212,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
       session: new Map(),
       worker: null, ws: null, workerPorts: [], bridge: null, tab: null, outbox: [],
       panel: { jam: null, chat: [], live: [], lyrics: null, target: null, toasts: [] },
-      intents: [], log: [], lastInput: -Infinity, fetches: []
+      intents: [], log: [], lastInput: -Infinity, fetches: [], reloads: []
     };
     world.peers.push(peer);
     await startWorker(peer);
@@ -292,6 +292,18 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
       touch(peer);
       peer.bridge?.disconnect();
       return openTab(peer, { videoId: peer.tab.model.dataId || undefined, ...opts });
+    },
+    // Opens a second YTM tab while the first port is still connected, so
+    // onConnect replaces `port` before onDisconnect fires.
+    openTab(peer, opts = {}) {
+      touch(peer);
+      return openTab(peer, { videoId: peer.tab?.model.dataId || undefined, ...opts });
+    },
+    closeTab(peer) {
+      peer.tab?.dispose();
+      peer.bridge?.disconnect();
+      peer.panel.jam = null;
+      peer.panel.target = null;
     },
     dropNetwork(peer, how = 'clean', clientNotices, serverNotices) {
       const conn = peer.ws?.conn;

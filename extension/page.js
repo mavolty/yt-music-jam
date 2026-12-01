@@ -579,8 +579,9 @@
       intent({ kind: 'play', pos: 0 });
       return;
     }
+    const rightSong = currentId() === target.videoId;
     if (!target.playing) {
-      intent({ kind: 'play', pos: v && v.readyState >= 2 ? v.currentTime : undefined });
+      intent({ kind: 'play', pos: rightSong && v && v.readyState >= 2 ? v.currentTime : undefined });
       return;
     }
     // The Jam plays. The button shows Pause exactly when the video plays, in
@@ -588,7 +589,7 @@
     // pressing it pauses everyone. A paused player (loading, at the barrier,
     // blocked) shows Play, so pressing it never pauses the Jam.
     if (v && !v.paused) {
-      intent({ kind: 'pause', pos: v.currentTime });
+      intent({ kind: 'pause', pos: rightSong ? v.currentTime : undefined });
       return;
     }
     if (follow.is('blocked') || serverNow() > target.at + 1000) rawPlay();

@@ -52,12 +52,14 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
         if (conn.serverClosed) return;
         conn.serverClosed = true;
         const entry = conn.entry;
-        entry?.sockets.delete(conn);
         down(conn, { close: { code, reason } });
-        // The runtime delivers the close event to the room even when the
-        // server side closed first (a replaced socket, end() closing all).
+        // A server-closed socket stays in getWebSockets() while CLOSING, until
+        // the close completes and the runtime delivers webSocketClose.
         // A socket the room never accepted (a refusal) has no handler.
-        if (entry) withRoom(entry, room => room.webSocketClose(conn.server, code, reason, true)).catch(e => sim.fail('relay', e));
+        if (entry) sim.after(latency(), () => {
+          entry.sockets.delete(conn);
+          withRoom(entry, room => room.webSocketClose(conn.server, code, reason, true)).catch(e => sim.fail('relay', e));
+        }, 'net');
       }
     };
     conn.client = { conn };
@@ -100,9 +102,19 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
 
   function roomFor(roomId) {
     if (rooms.has(roomId)) return rooms.get(roomId);
-    const entry = { sockets: new Set(), storage: new Map(), alarmId: 0, alarmAt: null, room: null, ready: null };
+    const entry = { sockets: new Set(), storage: new Map(), alarmId: 0, alarmAt: null, alarmReads: 0, alarmWrites: 0, deleteAlls: 0, room: null, ready: null };
     rooms.set(roomId, entry);
     return entry;
+  }
+
+  function scheduleAlarm(entry, time) {
+    if (entry.alarmId) sim.cancel(entry.alarmId);
+    entry.alarmAt = time;
+    entry.alarmId = sim.schedule(time, () => {
+      entry.alarmId = 0;
+      entry.alarmAt = null;
+      withRoom(entry, room => room.alarm()).catch(e => sim.fail('relay', e));
+    }, 'relay-alarm');
   }
 
   // The Durable Object state of one room: its storage and hibernating
@@ -115,20 +127,16 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
         get: async key => clone(entry.storage.get(key)),
         put: async (key, value) => void entry.storage.set(key, clone(value)),
         delete: async key => entry.storage.delete(key),
-        deleteAll: async () => entry.storage.clear(),
-        getAlarm: async () => entry.alarmAt,
+        deleteAll: async () => { entry.deleteAlls++; entry.storage.clear(); },
+        getAlarm: async () => { entry.alarmReads++; return entry.alarmAt; },
         // One alarm per room: setAlarm replaces it, deleteAlarm cancels it;
         // it fires room.alarm() on virtual time.
         setAlarm: async time => {
-          if (entry.alarmId) sim.cancel(entry.alarmId);
-          entry.alarmAt = time;
-          entry.alarmId = sim.schedule(time, () => {
-            entry.alarmId = 0;
-            entry.alarmAt = null;
-            withRoom(entry, room => room.alarm()).catch(e => sim.fail('relay', e));
-          }, 'relay-alarm');
+          entry.alarmWrites++;
+          scheduleAlarm(entry, time);
         },
         deleteAlarm: async () => {
+          entry.alarmWrites++;
           if (entry.alarmId) sim.cancel(entry.alarmId);
           entry.alarmId = 0;
           entry.alarmAt = null;
@@ -178,6 +186,12 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
       if (!entry) return false;
       entry.room = null;
       entry.ready = null;
+      return true;
+    },
+    setAlarm(roomId, time) {
+      const entry = rooms.get(roomId);
+      if (!entry) return false;
+      scheduleAlarm(entry, time);
       return true;
     },
     bind(conn, socket) {

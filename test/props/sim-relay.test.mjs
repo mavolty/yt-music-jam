@@ -87,18 +87,23 @@ test('B42 a room the previous release left behind still loads and ends on time',
     const room = roomOf(j.world, guest);
     const roomId = j.world.stored(guest).session.roomId;
     const meta = room.storage.get('meta');
-    assert.ok(room.storage.get('hostGoneAt'), 'the old keys are in storage');
+    const hostGoneAt = room.storage.get('hostGoneAt');
+    assert.ok(hostGoneAt, 'the old keys are in storage');
     // The previous release left the TTL re-armed over the grace once a
     // guest knocked. Then the relay updated (or the DO was evicted) and the
     // Room object rebuilds from storage alone.
+    j.world.relay.setAlarm(roomId, meta.expires);
     assert.ok(j.world.relay.redeploy(roomId), 'the relay rebuilt the room');
-    await j.world.run(100);
+    // Wake the rebuilt room via a guest heartbeat (not a fetch) so only the
+    // constructor can repair the clobbered alarm.
+    await j.world.run(6000);
+    assert.equal(room.alarmAt, Math.min(meta.expires, hostGoneAt + GRACE), 'the constructor repaired the clobbered alarm');
     await j.world.leave(guest);
     await j.world.run(300);
     await j.world.join(guest, j.code);
     await j.world.run(1000);
     assert.equal((await j.world.status(guest)).status, 'live', 'the guest is in the rebuilt room');
-    await j.world.run(31000);
+    await j.world.run(26000);
     for (const q of j.peers.slice(1)) assert.equal((await j.world.status(q)).status, 'ended', `${q.label} after the host was gone`);
     assert.ok(room.storage.get('meta').ended, 'the rebuilt room ends on the grace, not the TTL');
     assert.deepEqual(j.errors(), []);

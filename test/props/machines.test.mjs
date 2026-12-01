@@ -92,6 +92,29 @@ test('M1b the service worker machines are driven through their narrow windows', 
   }
   const illegal = r.violations.filter(v => v.rule === 'illegal-transition').map(v => v.detail);
   assert.deepEqual(illegal, []);
+
+  // Narrow windows introduced by review fixes: tab replaced while lyrics is
+  // asking (asking --miss-->) and host end arriving while room is hostAway.
+  const j = await jam({ seed: 78, peers: 2, fetchImpl: lrclibOk });
+  const id = j.world.songs.songs[6].videoId;
+  j.world.pick(j.guests[0], id);
+  await j.world.until(() => j.guests[0].panel.lyrics?.videoId === id && j.guests[0].panel.lyrics.status === 'loading', 5000);
+  await j.world.run(50);
+  j.world.openTab(j.guests[0], { videoId: id });
+  await j.world.run(1500);
+  const roomId = j.world.stored(j.host).session.roomId;
+  j.world.relay.rooms.get(roomId).storage.set('hostGoneAt', j.world.sim.now - 1000);
+  j.world.relay.redeploy(roomId);
+  await j.world.leave(j.host);
+  await j.world.run(1000);
+  for (const rec of j.world.machineLog) {
+    if (rec.kind === 'define') defined.set(rec.name, rec);
+    if (rec.kind === 'move') {
+      if (!taken.has(rec.name)) taken.set(rec.name, new Set());
+      taken.get(rec.name).add(`${rec.from}|${rec.event}`);
+    }
+    assert.notEqual(rec.kind, 'refused', `illegal transition: ${JSON.stringify(rec)}`);
+  }
 });
 
 test('M1c the page follow and scrub machines are driven through their narrow windows', async () => {
