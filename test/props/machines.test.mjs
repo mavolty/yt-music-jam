@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { scenarioArb, runScenario } from '../sim/scenario.mjs';
 import { jam } from '../sim/jam.mjs';
-import { EXT, loadScript, MACHINE_HOOK } from '../sim/core.mjs';
+import { EXT, loadModule, loadScript, MACHINE_HOOK } from '../sim/core.mjs';
 
 const RUNS = Number(process.env.MACHINE_RUNS || 60);
 // A fixed seed, so the "every designed transition is taken" check does not
@@ -273,6 +273,119 @@ test('M1c the page follow and scrub machines are driven through their narrow win
   }
 });
 
+test('M1d the content and updater UI machines are driven through their narrow windows', async () => {
+  const recordHook = rec => {
+    if (rec.kind === 'define') defined.set(rec.name, rec);
+    if (rec.kind === 'move') {
+      if (!taken.has(rec.name)) taken.set(rec.name, new Set());
+      taken.get(rec.name).add(`${rec.from}|${rec.event}`);
+    }
+    assert.notEqual(rec.kind, 'refused', `illegal transition: ${JSON.stringify(rec)}`);
+  };
+
+  // 1. bridge: connected --invalidate--> and waiting --invalidate-->
+  {
+    const j = await jam({ seed: 90, peers: 2 });
+    const [host, guest] = j.peers;
+    // connected --invalidate-->: runtime invalidated before port disconnects
+    guest.tab.content.chrome.runtime.id = undefined;
+    j.world.freezeWorker(guest);
+    await j.world.run(300);
+    // waiting --invalidate-->: worker stops, bridge enters waiting, then runtime invalidates before retry
+    j.world.freezeWorker(host);
+    await j.world.run(50);
+    host.tab.content.chrome.runtime.id = undefined;
+    await j.world.run(500);
+    for (const rec of j.world.machineLog) recordHook(rec);
+  }
+
+  // 2. lyrics-scroll: stopped -> following <-> held -> stopped
+  {
+    let now = 1000;
+    const rafs = new Map();
+    let seq = 0;
+    const ctx = vm.createContext({ Date: { now: () => now } });
+    ctx.globalThis = ctx;
+    ctx[MACHINE_HOOK] = recordHook;
+    loadScript(join(EXT, 'machine.js'), ctx);
+    loadScript(join(EXT, 'lyrics-scroll.js'), ctx);
+    let visible = true;
+    const scroll = ctx.ytmJamLyricsScroll({
+      canRun: () => visible,
+      readIndex: () => 0,
+      requestFrame: fn => { const id = ++seq; rafs.set(id, fn); return id; },
+      cancelFrame: id => rafs.delete(id),
+      now: () => now
+    });
+    const tick = dt => { now += dt; const fns = [...rafs.values()]; rafs.clear(); for (const fn of fns) fn(); };
+    scroll.sync(); // stopped --start--> following
+    tick(16); // following --tick--> following
+    scroll.userScroll(); // following --hold--> held
+    tick(1000); // held --tick--> held
+    scroll.userScroll(); // held --hold--> held
+    tick(4500); // held --resume--> following
+    scroll.stop(); // following --stop--> stopped
+    scroll.sync(); // stopped --start--> following
+    scroll.userScroll(); // following --hold--> held
+    visible = false;
+    tick(16); // held --stop--> stopped
+  }
+
+  // 3. queue-drag: idle -> pressed -> (release | cancel | dragging -> over -> drop | cancel)
+  {
+    const ctx = vm.createContext({ Math, Boolean, Object });
+    ctx.globalThis = ctx;
+    ctx[MACHINE_HOOK] = recordHook;
+    loadScript(join(EXT, 'machine.js'), ctx);
+    loadScript(join(EXT, 'queue-drag.js'), ctx);
+    const drag = ctx.ytmJamQueueDrag({ canMove: () => true });
+    drag.press({ id: 'a', pointerId: 1, startY: 10 });
+    drag.end({ pointerId: 1, cancelled: false }); // pressed --release-->
+    drag.press({ id: 'a', pointerId: 1, startY: 10 });
+    drag.end({ pointerId: 1, cancelled: true }); // pressed --cancel-->
+    drag.press({ id: 'a', pointerId: 1, startY: 10 });
+    drag.move({ pointerId: 1, clientY: 30, findBefore: () => 'b' }); // pressed --far-->, dragging --over-->
+    drag.end({ pointerId: 1, cancelled: false }); // dragging --drop-->
+    drag.press({ id: 'a', pointerId: 1, startY: 10 });
+    drag.move({ pointerId: 1, clientY: 30, findBefore: () => null });
+    drag.end({ pointerId: 1, cancelled: true }); // dragging --cancel-->
+  }
+
+  // 4. update-ui: every checking outcome, every install stage, every fail edge, retry from failed
+  {
+    const ctx = vm.createContext({ Promise, Error, Boolean, Object, Array, String, Number, JSON });
+    ctx.globalThis = ctx;
+    ctx[MACHINE_HOOK] = recordHook;
+    const { createUpdateUi } = (await loadModule(join(EXT, 'update-ui.js'), ctx)).namespace;
+    const dir = { name: 'ext', queryPermission: async () => 'granted', requestPermission: async () => 'granted' };
+    const baseDeps = {
+      savedFolder: async () => dir, saveFolder: async () => {}, forgetFolder: async () => {},
+      pickDirectory: async () => dir, isThisExtension: async () => true,
+      downloadChanged: async () => [], writeFiles: async () => {}, landed: async () => true,
+      getJamStatus: async () => ({ status: 'idle' }), reloadAfterUpdate: async () => {}
+    };
+    // checking --current--> upToDate
+    await createUpdateUi({ ...baseDeps, checkForUpdate: async () => ({ state: 'current', changed: [] }) }).show();
+    // checking --fail--> checkFailed
+    await createUpdateUi({ ...baseDeps, checkForUpdate: async () => { throw new Error('err'); } }).show();
+    // picking/downloading/installing/verifying fail edges + retry + full success path
+    let stageFail = 'pick';
+    const ui = createUpdateUi({
+      ...baseDeps,
+      checkForUpdate: async () => ({ state: 'available', changed: [{ name: 'a.js', sha: '1', url: 'u' }] }),
+      isThisExtension: async () => stageFail !== 'pick',
+      downloadChanged: async () => { if (stageFail === 'dl') throw new Error('dl'); return []; },
+      writeFiles: async () => { if (stageFail === 'write') throw new Error('write'); },
+      landed: async () => stageFail !== 'verify'
+    });
+    await ui.show(); // checking --available--> ready
+    for (const f of ['pick', 'dl', 'write', 'verify', 'none']) {
+      stageFail = f;
+      await ui.start();
+    }
+  }
+});
+
 test('M2 every machine is well-formed: all states reachable, none a trap', () => {
   const problems = [...defined.values()].flatMap(wellFormed);
   assert.deepEqual(problems, []);
@@ -317,6 +430,6 @@ test('M5 each world loads its own copy of the helper, before the script that use
   const main = scripts.find(c => c.world === 'MAIN').js;
   const isolated = scripts.find(c => c.world !== 'MAIN').js;
   assert.deepEqual(main, ['machine-main.js', 'page.js']);
-  assert.deepEqual(isolated, ['machine.js', 'content.js']);
+  assert.deepEqual(isolated, ['machine.js', 'bridge.js', 'lyrics-scroll.js', 'queue-drag.js', 'content.js']);
   assert.equal(new Set([...main, ...isolated]).size, main.length + isolated.length, 'no file in both worlds');
 });

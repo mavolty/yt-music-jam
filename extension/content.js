@@ -1,11 +1,9 @@
 // Isolated world: relays between page.js (main world) and the background
 // session, and draws the Jam panel. Strings only cross the world boundary.
 
-const machine = globalThis.ytmJamMachine; // extension/machine.js, loaded first
 const TO_PAGE = 'ytm-jam:to-page';
 const FROM_PAGE = 'ytm-jam:from-page';
 
-let port = null;
 let jam = null;
 let chatMessages = [];
 let unread = 0;
@@ -14,52 +12,27 @@ let lastJamCode = null;
 let lastNames = '';
 let lyricsData = null;
 let lyricsNodes = [];
-let activeLyricIndex = -1;
-let lyricsRaf = 0;
-let manualScrollUntil = 0;
-let needsRecenter = false;
 
 function toPage(message) {
   document.dispatchEvent(new CustomEvent(TO_PAGE, { detail: JSON.stringify(message) }));
 }
 
-// Messages the page sent while the service worker was restarting; a press
-// in that moment would otherwise be lost.
-// Only fresh ones are delivered: a press from long ago must not land now.
-const outbox = []; // { message, at }
-const OUTBOX_MAX_AGE = 10000;
-
-function post(message) {
-  try {
-    if (port) return port.postMessage(message), true;
-  } catch {} // disconnected, and onDisconnect has not run yet
-  if (outbox.length < 50) outbox.push({ message, at: Date.now() });
-  return false;
-}
-
-function connect() {
-  port = chrome.runtime.connect({ name: 'ytm-jam' });
-  port.onMessage.addListener(message => {
+const bridge = globalThis.ytmJamBridge({
+  name: 'ytm-jam',
+  onMessage(message) {
     if (message.type === 'jam') render(message.jam);
     else if (message.type === 'chat') onChat(message.messages, message.live);
     else if (message.type === 'lyrics') onLyrics(message.lyrics);
     else toPage(message);
-  });
-  port.onDisconnect.addListener(() => {
-    port = null;
-    setTimeout(connect, 200); // service worker restarted
-  });
-  port.postMessage({ type: 'hello' });
-  for (const { message, at } of outbox.splice(0)) if (Date.now() - at < OUTBOX_MAX_AGE) post(message);
-}
+  }
+});
+const post = message => bridge.post(message);
 
 document.addEventListener(FROM_PAGE, event => {
   const message = JSON.parse(event.detail);
   if (message.type === 'toast') return toast(message.text);
   post(message);
 });
-
-connect();
 
 // ---------- panel ----------
 
@@ -403,13 +376,8 @@ function sendShift(delta) {
 shiftMinusBtn.addEventListener('click', () => sendShift(-0.25));
 shiftPlusBtn.addEventListener('click', () => sendShift(0.25));
 
-function pauseAutoScroll() {
-  manualScrollUntil = Date.now() + 4000;
-  needsRecenter = true;
-}
-
 for (const ev of ['wheel', 'touchstart', 'touchmove', 'pointerdown']) {
-  lyricsBody.addEventListener(ev, pauseAutoScroll, { passive: true });
+  lyricsBody.addEventListener(ev, () => lyricsScroll.userScroll(), { passive: true });
 }
 
 function el(tag, attrs = {}, ...children) {
@@ -513,22 +481,6 @@ function updateShiftControls() {
   shiftPlusBtn.disabled = ended || shift >= 30;
 }
 
-function findActiveLine(lines, lyricTime) {
-  let lo = 0;
-  let hi = lines.length - 1;
-  let ans = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lines[mid].t <= lyricTime) {
-      ans = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return ans;
-}
-
 function centerLyricLine(node, smooth) {
   if (!node || !lyricsBody.clientHeight) return;
   const top = node.offsetTop - lyricsBody.clientHeight / 2 + node.clientHeight / 2;
@@ -536,60 +488,30 @@ function centerLyricLine(node, smooth) {
   lyricsBody.scrollTo({ top: clamped, behavior: smooth && !reducedMotion() ? 'smooth' : 'auto' });
 }
 
-function updateActiveLyric(smooth) {
-  if (!lyricsData || lyricsData.status !== 'ready' || lyricsData.kind !== 'synced' || !lyricsNodes.length) return;
-  const player = document.querySelector('#movie_player');
-  if (player?.classList.contains('ad-showing')) return;
-  const video = player?.querySelector('video') || document.querySelector('video');
-  if (!video || !Number.isFinite(video.currentTime)) return;
-  const lyricTime = video.currentTime - (lyricsData.autoOffset || 0) - (lyricsData.shift || 0);
-  const idx = findActiveLine(lyricsData.lines, lyricTime);
-  const now = Date.now();
-  if (idx !== activeLyricIndex) {
-    activeLyricIndex = idx;
+const lyricsScroll = globalThis.ytmJamLyricsScroll({
+  canRun: () => lyricsVisible() && lyricsData?.status === 'ready' && lyricsData.kind === 'synced' && lyricsNodes.length > 0,
+  readIndex() {
+    if (!lyricsData || lyricsData.status !== 'ready' || lyricsData.kind !== 'synced' || !lyricsNodes.length) return null;
+    const player = document.querySelector('#movie_player');
+    if (player?.classList.contains('ad-showing')) return null;
+    const video = player?.querySelector('video') || document.querySelector('video');
+    if (!video || !Number.isFinite(video.currentTime)) return null;
+    const lyricTime = video.currentTime - (lyricsData.autoOffset || 0) - (lyricsData.shift || 0);
+    return globalThis.ytmJamLyricsScroll.findActiveLine(lyricsData.lines, lyricTime);
+  },
+  onActive(idx) {
     for (let i = 0; i < lyricsNodes.length; i++) {
       lyricsNodes[i].classList.toggle('active', i === idx);
       lyricsNodes[i].classList.toggle('past', idx >= 0 && i < idx);
     }
-    if (idx >= 0 && lyricsVisible()) {
-      if (now >= manualScrollUntil) {
-        centerLyricLine(lyricsNodes[idx], smooth);
-        needsRecenter = false;
-      } else {
-        needsRecenter = true;
-      }
-    }
-  } else if (needsRecenter && idx >= 0 && lyricsVisible() && now >= manualScrollUntil) {
-    centerLyricLine(lyricsNodes[idx], true);
-    needsRecenter = false;
+  },
+  onCenter(idx, smooth) {
+    centerLyricLine(lyricsNodes[idx], smooth);
   }
-}
+});
 
-function stopLyricsLoop() {
-  if (!lyricsRaf) return;
-  cancelAnimationFrame(lyricsRaf);
-  lyricsRaf = 0;
-}
-
-function syncLyricsLoop() {
-  const shouldRun = lyricsVisible() && lyricsData?.status === 'ready' && lyricsData.kind === 'synced' && lyricsNodes.length > 0;
-  if (!shouldRun) {
-    stopLyricsLoop();
-    return;
-  }
-  if (lyricsRaf) return;
-  updateActiveLyric(false);
-  if (activeLyricIndex >= 0 && Date.now() >= manualScrollUntil) {
-    centerLyricLine(lyricsNodes[activeLyricIndex], false);
-  }
-  const step = () => {
-    lyricsRaf = 0;
-    if (!lyricsVisible() || lyricsData?.status !== 'ready' || lyricsData.kind !== 'synced' || !lyricsNodes.length) return;
-    updateActiveLyric(true);
-    lyricsRaf = requestAnimationFrame(step);
-  };
-  lyricsRaf = requestAnimationFrame(step);
-}
+const stopLyricsLoop = () => lyricsScroll.stop();
+const syncLyricsLoop = () => lyricsScroll.sync();
 
 function onLyrics(next) {
   const prev = lyricsData;
@@ -603,15 +525,12 @@ function onLyrics(next) {
   lyricsData = next || null;
   if (sameReady) {
     updateShiftControls();
-    updateActiveLyric(true);
+    lyricsScroll.refresh();
     return;
   }
 
-  stopLyricsLoop();
+  lyricsScroll.reset();
   lyricsNodes = [];
-  activeLyricIndex = -1;
-  manualScrollUntil = 0;
-  needsRecenter = false;
 
   if (!lyricsData) {
     lyricsPanel.dataset.status = 'idle';
@@ -673,10 +592,7 @@ function onLyrics(next) {
   lyricsBody.replaceChildren(...lyricsNodes);
   lyricsBody.scrollTop = 0;
 
-  if (lyricsData.kind === 'synced') {
-    updateActiveLyric(false);
-    syncLyricsLoop();
-  }
+  if (lyricsData.kind === 'synced') lyricsScroll.refresh();
 }
 
 function songRow(song, { who, mine, actions }) {
@@ -770,11 +686,29 @@ function intent(value) {
 //   dragging --drop|cancel--> idle
 // While a row is pressed or dragged the queue is not redrawn under it.
 
-const DRAG_START_PX = 4;
-const dragging = machine('queue-drag', 'idle', {
-  idle: { press: 'pressed' },
-  pressed: { far: 'dragging', release: 'idle', cancel: 'idle' },
-  dragging: { over: 'dragging', drop: 'idle', cancel: 'idle' }
+const canMove = () => jam && jam.status !== 'ended';
+const dragging = globalThis.ytmJamQueueDrag({
+  canMove,
+  onDragStart(d) {
+    d.extra.classList.add('dragging');
+  },
+  onOver(d, dy, beforeId) {
+    d.extra.style.transform = `translateY(${dy}px)`;
+    const others = [...$('.queue').children].filter(row => row !== d.extra);
+    for (const row of others) row.classList.toggle('drop-before', row.dataset.id === beforeId);
+    $('.queue').classList.toggle('drop-end', beforeId === null);
+  },
+  onMove(id, beforeId) {
+    intent({ kind: 'move', id, before: beforeId });
+    showMoved(id, beforeId); // until the session's answer redraws it
+  },
+  onEnd(d, { wasDragging }) {
+    try {
+      if (d.extra.hasPointerCapture(d.pointerId)) d.extra.releasePointerCapture(d.pointerId);
+    } catch {}
+    if (wasDragging) queueDrawn = ''; // the dragged row and the drop marker are drawn over
+    if (jam) renderQueue(); // and any change that waited for the press
+  }
 });
 let queueDrawn = ''; // what the rows show now; the Jam is pushed often, the queue changes rarely
 
@@ -815,55 +749,45 @@ function renderQueue() {
   }
 }
 
-const canMove = () => jam && jam.status !== 'ended';
-
 function startDrag(event, li) {
-  if (!dragging.is('idle') || !event.isPrimary || event.button !== 0 || event.target.closest('button') || !canMove()) return;
-  try {
-    li.setPointerCapture(event.pointerId);
-  } catch {
-    return; // the pointer is already gone
-  }
-  dragging.go('press', { id: li.dataset.id, li, pointerId: event.pointerId, startY: event.clientY });
+  dragging.press({
+    id: li.dataset.id,
+    pointerId: event.pointerId,
+    startY: event.clientY,
+    isPrimary: event.isPrimary,
+    button: event.button,
+    onButton: Boolean(event.target.closest('button')),
+    extra: li,
+    capture() {
+      try {
+        li.setPointerCapture(event.pointerId);
+        return true;
+      } catch {
+        return false; // the pointer is already gone
+      }
+    }
+  });
 }
 
 function moveDrag(event) {
-  const d = dragging.data;
-  if (dragging.is('idle') || event.pointerId !== d.pointerId) return;
-  const dy = event.clientY - d.startY;
-  if (dragging.is('pressed')) {
-    if (Math.abs(dy) < DRAG_START_PX) return;
-    dragging.go('far', { ...d, before: undefined });
-    d.li.classList.add('dragging');
-  }
-  event.preventDefault();
-  d.li.style.transform = `translateY(${dy}px)`;
-  // It lands before the first other row whose middle is below the pointer.
-  const others = [...$('.queue').children].filter(row => row !== d.li);
-  const before = others.find(row => {
-    const box = row.getBoundingClientRect();
-    return event.clientY < box.top + box.height / 2;
-  }) || null;
-  dragging.go('over', { ...dragging.data, before });
-  for (const row of others) row.classList.toggle('drop-before', row === before);
-  $('.queue').classList.toggle('drop-end', before === null);
+  const moved = dragging.move({
+    pointerId: event.pointerId,
+    clientY: event.clientY,
+    findBefore(clientY, d) {
+      // It lands before the first other row whose middle is below the pointer.
+      const others = [...$('.queue').children].filter(row => row !== d.extra);
+      const before = others.find(row => {
+        const box = row.getBoundingClientRect();
+        return clientY < box.top + box.height / 2;
+      });
+      return before ? before.dataset.id : null;
+    }
+  });
+  if (moved) event.preventDefault();
 }
 
 function endDrag(event, cancelled) {
-  const d = dragging.data;
-  if (dragging.is('idle') || event.pointerId !== d.pointerId) return;
-  const wasDragging = dragging.is('dragging');
-  dragging.go(cancelled ? 'cancel' : wasDragging ? 'drop' : 'release');
-  try {
-    if (d.li.hasPointerCapture(event.pointerId)) d.li.releasePointerCapture(event.pointerId);
-  } catch {}
-  if (wasDragging && !cancelled && d.before !== undefined && canMove()) {
-    const beforeId = d.before ? d.before.dataset.id : null;
-    intent({ kind: 'move', id: d.id, before: beforeId });
-    showMoved(d.id, beforeId); // until the session's answer redraws it
-  }
-  if (wasDragging) queueDrawn = ''; // the dragged row and the drop marker are drawn over
-  if (jam) renderQueue(); // and any change that waited for the press
+  dragging.end({ pointerId: event.pointerId, cancelled });
 }
 
 // Shows a drop at once. A drop on a song that has just left the queue is not
