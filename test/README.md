@@ -87,6 +87,16 @@ Every bug fixed in this project, and every one this work found, has a property t
 | A tab reloading mid-fetch waited 15 s on the dead tab's lyrics answer | this work | B51 |
 | Concurrent update checks doubled GitHub calls and could overwrite a fresh answer with a failure | this work | B52, B53 |
 | The session machine's first version: an ended Jam vanished from the panel; a retry read as a new "connecting" Jam; and a socket that had been live reconnected with no backoff, dialling an unreachable relay in a hot loop (found in review) | this work | B54, B55, B56 |
+| A blocked tab that left and rejoined the same Jam on the same write never showed the press-play hint again (found by the explorer) | this work | B60 (`sim-page`) |
+| Seeks made while paused or at the start barrier fed the seek-lead learning | this work | B61 |
+| Leaving a Jam left the page's picks and load guard behind: an in-flight pick hijacked the next Jam, and a stale guard held off loading for 6 s | this work | B62, B63 |
+| A song the page had just reported held off a newer write for 2 s (the Host's autonav while the queue had a song) | this work | B64 |
+| Play pressed before YTM mounted its video element paused the whole Jam | this work | B65 |
+| pointercancel, or the Jam ending mid-drag, left the progress bar "dragging" forever; a first drag's timer cut a second drag short | this work | B66, B67 |
+| Leaving the start barrier early left the MessageChannel spinning until the old start instant | this work | B68 |
+| Leaving a Jam did not clear the page's target, so the player bar stayed captured | this work | B69 |
+| The follow machine's first version sent Pause only from its playing phases: a press while the song was still starting did nothing although the button showed Pause (found in review) | this work | B70 |
+| A sender's chat messages could swap places when the clock estimate stepped back between them (found by fast-check, pinned as an example) | this work | B16 |
 | Chat history to late joiners, newest 200, invalid messages | chat review | B16 (`sim-chat-lyrics`) |
 | Lyrics "loading" forever, 429 cached, timeouts | lyrics review | B18 |
 | Indonesian tags, `(official) ft` emptied, LRC stamp overflow (found by fast-check) | lyrics review, this work | `lyrics.test.mjs` |
@@ -97,7 +107,7 @@ Every bug fixed in this project, and every one this work found, has a property t
 A property that also passes on the buggy code proves nothing, so each was run against the bug:
 
 - **Old commits** (`JAM_EXT=<old checkout>/extension npm test`): on `9f1b003` (before this work) B11, B14 and B19-B31 fail; on `2ee3a4e` (before the miniplayer fix) B01, B02, B06 fail; on `7958433` B06 fails. Fixes made before the current design (`a12a892`) cannot run in this harness.
-- **Mutants** (`node --experimental-vm-modules test/sim/mutants.mjs`): copies of today's code with one fix reverted, for fixes that never had a buggy commit (made during review) and for the rest. All 33 are killed (`mutants.mjs` counts a kill only when the named property fails). Several survived at first, and each led to a stronger property: B19 (the repeated "ended" masked a missing stop timer), B14 (the press came after the restarted worker had caught up; acting at once then found a real bug, presses lost during a worker restart), B08 (no concurrent traffic to deliver a stale frame), B22 (the model never kept YTM's "ended" state; it now does either, as seen live), B11 and B27 (their windows are narrow; the properties now aim at them: a first click landing before the second, and YTM moving the player right after a catch-up seek).
+- **Mutants** (`node --experimental-vm-modules test/sim/mutants.mjs`): copies of today's code with one fix reverted, for fixes that never had a buggy commit (made during review) and for the rest. All 61 are killed (`mutants.mjs` counts a kill only when the named property fails). Several survived at first, and each led to a stronger property: B19 (the repeated "ended" masked a missing stop timer), B14 (the press came after the restarted worker had caught up; acting at once then found a real bug, presses lost during a worker restart), B08 (no concurrent traffic to deliver a stale frame), B22 (the model never kept YTM's "ended" state; it now does either, as seen live), B11 and B27 (their windows are narrow; the properties now aim at them: a first click landing before the second, and YTM moving the player right after a catch-up seek).
 
 `sim-fuzz.test.mjs` is the model-based property over all of it: random Jams of 2-6 people with random networks, browsers and actions, every invariant above.
 

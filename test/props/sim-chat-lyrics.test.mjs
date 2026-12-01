@@ -43,7 +43,12 @@ test('B16 chat history reaches late joiners, and everyone keeps the same newest 
       const shown = j.peers[0].panel.chat.filter(m => mine.includes(m.text)).map(m => m.text);
       assert.deepEqual(shown, mine, `${label}'s messages out of order`);
     }
-  }), { numRuns: RUNS });
+  }), {
+    numRuns: RUNS,
+    // The clock estimate stepped back 51 ms between two of the host's
+    // messages 50 ms apart, and they swapped places.
+    examples: [[{ seed: 135849907, peers: 2, who: 0 }, [[0, ' ']], 181]]
+  });
 });
 
 const lrclib = mode => (url, init, peer) => {

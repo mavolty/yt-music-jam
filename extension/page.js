@@ -583,10 +583,11 @@
       intent({ kind: 'play', pos: v && v.readyState >= 2 ? v.currentTime : undefined });
       return;
     }
-    // The Jam plays: only a player that is actually playing should pause
-    // everyone. A player still loading, waiting, at the barrier, starting or
-    // blocked shows Play on its button, so pressing it never pauses the Jam.
-    if (follow.is('playing', 'seeking') && v && !v.paused) {
+    // The Jam plays. The button shows Pause exactly when the video plays, in
+    // whatever phase (a start still seeking or buffering included), and then
+    // pressing it pauses everyone. A paused player (loading, at the barrier,
+    // blocked) shows Play, so pressing it never pauses the Jam.
+    if (v && !v.paused) {
       intent({ kind: 'pause', pos: v.currentTime });
       return;
     }

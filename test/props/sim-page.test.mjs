@@ -316,3 +316,23 @@ test('B69 leaving a Jam releases the player back to YouTube Music', async () => 
     assert.deepEqual(j.errors(), []);
   }), { numRuns: RUNS });
 });
+
+// Found in review of the follow machine: Pause was sent only from the
+// `playing` and `seeking` phases, so a press while the song was still
+// starting (YTM seeking to the start, buffering) did nothing although the
+// button showed Pause. The button shows Pause exactly when the video plays;
+// pressing it then pauses everyone.
+test('B70 Play/Pause on a player that is playing pauses everyone, in any phase', async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1e9 }), fc.integer({ min: 2, max: 4 }), fc.nat(3), fc.integer({ min: 0, max: 1500 }), async (seed, n, who, delay) => {
+    const j = await jam({ seed, peers: n });
+    const p = j.peers[who % n];
+    j.world.pick(j.host, j.world.songs.songs[3].videoId);
+    await j.world.until(() => j.play(p)?.videoId === j.world.songs.songs[3].videoId, 5000);
+    await j.world.run(delay);
+    if (j.world.player(p).paused || !j.play(p).playing) return; // the button shows Play: B21/B31 cover it
+    j.world.click(p, 'play');
+    await j.world.run(3000);
+    for (const r of j.peers) assert.equal(j.play(r).playing, false, `${r.label}: the press on ${p.label} paused the Jam`);
+    assert.deepEqual(j.errors(), []);
+  }), { numRuns: Math.max(RUNS, 60) });
+});

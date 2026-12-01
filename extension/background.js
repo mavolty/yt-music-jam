@@ -51,6 +51,7 @@ const LRCLIB_CLIENT = 'YT Music Jam (https://github.com/mavolty/yt-music-jam)';
 let writer = crypto.randomUUID();
 let state = emptyState();
 let chat = new Map(); // id -> { id, by, name, text, at }
+let lastChatAt = 0; // the stamp of this person's last message
 const lyricsCache = new Map(); // videoId -> LyricsResult
 const ytmWaiters = new Map(); // videoId -> Set<resolve>
 let lamport = 0;
@@ -518,7 +519,10 @@ function sendChat(text) {
   if (!session || conn.is('ended') || typeof text !== 'string') return;
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > CHAT_MAX_LEN) return;
-  const msg = { id: crypto.randomUUID(), by: session.peer, name: session.name, text: trimmed, at: serverNow() };
+  // The clock estimate can step back a little when a better sample comes in;
+  // a person's own messages must still keep the order they were sent in.
+  lastChatAt = Math.max(serverNow(), lastChatAt + 1);
+  const msg = { id: crypto.randomUUID(), by: session.peer, name: session.name, text: trimmed, at: lastChatAt };
   mergeChat([msg]);
   send({ t: 'chat', msg });
   pushChat([msg]);
