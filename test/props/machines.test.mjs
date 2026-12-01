@@ -19,6 +19,12 @@ import { scenarioArb, runScenario } from '../sim/scenario.mjs';
 import { EXT, loadScript, MACHINE_HOOK } from '../sim/core.mjs';
 
 const RUNS = Number(process.env.MACHINE_RUNS || 60);
+// A fixed seed, so the "every designed transition is taken" check does not
+// flap when one rare edge misses a random draw; FC_SEED overrides it.
+const FC_SEED = Number(process.env.FC_SEED || 0x5eed);
+// LRCLIB answers in these Jams, so the lyrics machine's cached-answer paths
+// (and every other machine's happy paths) are exercised at all.
+const lrclibOk = url => (!url.startsWith('https://lrclib.net/') ? null : { ok: true, status: 200, json: async () => [{ id: 1, trackName: 'x', artistName: 'y', duration: 9999, plainLyrics: 'hello', instrumental: false }] });
 
 function reach(table, from) {
   const seen = new Set([from]);
@@ -43,7 +49,7 @@ const taken = new Map(); // name -> Set("from|event")
 
 test('M1 in random Jams no machine takes a transition nobody designed', async () => {
   await fc.assert(fc.asyncProperty(scenarioArb({ maxPeers: 5, maxSteps: 20 }), async spec => {
-    const r = await runScenario(spec);
+    const r = await runScenario(spec, { fetchImpl: lrclibOk });
     for (const rec of r.world.machineLog) {
       if (rec.kind === 'define') defined.set(rec.name, rec);
       if (rec.kind === 'move') {
@@ -53,7 +59,38 @@ test('M1 in random Jams no machine takes a transition nobody designed', async ()
     }
     const illegal = r.violations.filter(v => v.rule === 'illegal-transition').map(v => v.detail);
     assert.deepEqual(illegal, []);
-  }), { numRuns: RUNS });
+  }), { numRuns: RUNS, seed: FC_SEED });
+});
+
+// The narrow windows - timers, mid-fetch redirects, reconnect handshakes -
+// are driven once, deterministically, so M3 does not depend on random draws
+// landing inside them.
+test('M1b the service worker machines are driven through their narrow windows', async () => {
+  const spec = {
+    seed: 77, n: 3, hostAutoplay: false, strict: false,
+    peers: Array.from({ length: 8 }, () => ({ variant: 'classic', cueChance: 0, stallRate: 0, hidden: false, apiFail: 0 })),
+    steps: [
+      { a: { t: 'click', p: 0, name: 'play' }, wait: 800 }, // the Jam starts paused
+      { a: { t: 'lyricsdance', p: 2, leave: true }, wait: 1500 }, // clears: a leave in each busy state
+      { a: { t: 'lyricsdance', p: 1, leave: false }, wait: 1500 }, // recalls, finds
+      { a: { t: 'endwait', p: 0, how: 'reload' }, wait: 1500 },
+      { a: { t: 'click', p: 1, name: 'play' }, wait: 800 }, // a write during the end wait
+      { a: { t: 'endwait', p: 0, how: 'leave' }, wait: 1500 },
+      { a: { t: 'rebegin', p: 1 }, wait: 1200 },
+      { a: { t: 'joinleave', p: 2 }, wait: 1200 },
+      { a: { t: 'joindrop', p: 1 }, wait: 1200 },
+      { a: { t: 'updatecheck', p: 1 }, wait: 1500 },
+      { a: { t: 'silentwait', p: 1 }, wait: 1500 }
+    ]
+  };
+  const r = await runScenario(spec, { fetchImpl: lrclibOk, settleMs: 5000 });
+  for (const rec of r.world.machineLog) if (rec.kind === 'define') defined.set(rec.name, rec);
+  for (const rec of r.world.machineLog) if (rec.kind === 'move') {
+    if (!taken.has(rec.name)) taken.set(rec.name, new Set());
+    taken.get(rec.name).add(`${rec.from}|${rec.event}`);
+  }
+  const illegal = r.violations.filter(v => v.rule === 'illegal-transition').map(v => v.detail);
+  assert.deepEqual(illegal, []);
 });
 
 test('M2 every machine is well-formed: all states reachable, none a trap', () => {

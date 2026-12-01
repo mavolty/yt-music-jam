@@ -34,6 +34,12 @@ const action = fc.oneof(
   { weight: 1, arbitrary: fc.record({ t: fc.constant('rejoin'), p: fc.nat(7) }) },
   { weight: 1, arbitrary: fc.record({ t: fc.constant('hidden'), p: fc.nat(7), on: fc.boolean() }) },
   { weight: 1, arbitrary: fc.record({ t: fc.constant('joinbad'), p: fc.nat(7) }) },
+  { weight: 2, arbitrary: fc.record({ t: fc.constant('rebegin'), p: fc.nat(7) }) },
+  { weight: 2, arbitrary: fc.record({ t: fc.constant('joinleave'), p: fc.nat(7) }) },
+  { weight: 2, arbitrary: fc.record({ t: fc.constant('joindrop'), p: fc.nat(7) }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('silentwait'), p: fc.nat(7) }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('updatecheck'), p: fc.nat(7) }) },
+  { weight: 3, arbitrary: fc.record({ t: fc.constant('endwait'), p: fc.nat(7), how: fc.constantFrom('reload', 'leave') }) },
   { weight: 1, arbitrary: fc.record({ t: fc.constant('roomttl') }) },
   { weight: 1, arbitrary: fc.record({ t: fc.constant('hostaway') }) },
   { weight: 1, arbitrary: fc.record({ t: fc.constant('hostback') }) },
@@ -49,13 +55,13 @@ export const scenarioArb = (opts = {}) => fc.record({
   steps: fc.array(fc.record({ a: action, wait: fc.integer({ min: 0, max: 15000 }) }), { minLength: 1, maxLength: opts.maxSteps || 25 })
 });
 
-export async function runScenario(spec, { settleMs = 25000, trace = false, hook } = {}) {
+export async function runScenario(spec, { settleMs = 25000, trace = false, hook, fetchImpl } = {}) {
   const tabs = spec.peers.slice(0, spec.n).map((o, i) => ({
     ...o,
     strictAutoplay: spec.strict && i > 0 && i % 2 === 1, // some guests never clicked their tab
     autoplayOn: i === 0 ? spec.hostAutoplay : true
   }));
-  const world = await createWorld({ seed: spec.seed, peers: spec.n, tabs });
+  const world = await createWorld({ seed: spec.seed, peers: spec.n, tabs, fetchImpl });
   const { sim, peers, songs } = world;
   const log = [];
   const say = line => { if (trace) log.push(`${(sim.now % 1e7) / 1000}s ${line}`); };
@@ -99,6 +105,111 @@ export async function runScenario(spec, { settleMs = 25000, trace = false, hook 
       case 'hidden': p.tab.setOpt('hidden', a.on); break;
       // A code nobody ever started: the relay has no room for it.
       case 'joinbad': if (p !== host) await world.join(p, 'ZZZZ99'); break;
+      // A second begin while the first is still building (a double-click);
+      // a leave that lands while the join it follows is still building, or
+      // while the new socket is still opening.
+      case 'rebegin': if (p !== host) { world.popup(p, { type: 'join', code, name: 'Again' }); world.popup(p, { type: 'join', code, name: 'Again 2' }); await world.run(1500); } break;
+      case 'joinleave': if (p !== host) { const was = p.ws; world.popup(p, { type: 'join', code, name: 'Brief' }); await world.until(() => p.ws?.conn && p.ws !== was, 200); world.popup(p, { type: 'leave' }); await world.run(1500); } break;
+      // A drop that lands while the new socket is still opening, then a
+      // leave that lands while the reconnect is counting down.
+      case 'joindrop': if (p !== host) { const was = p.ws; world.popup(p, { type: 'join', code, name: 'Brief' }); await world.until(() => p.ws && p.ws !== was, 200); p.ws.close(); sim.after(100, () => world.popup(p, { type: 'leave' }), 'test'); await world.run(2500); } break;
+      // A silent drop nobody's OS notices: only the heartbeat can catch it.
+      case 'silentwait': world.dropNetwork(p, 'silent'); await world.run(20000); break;
+      // The update alarm and the popup's check land together.
+      case 'updatecheck': if (p.worker) { p.worker.chrome.alarms.onAlarm.fns[0]?.({ name: 'update-check' }); world.popup(p, { type: 'check-update' }); await world.run(2000); } break;
+      // The song ends on the Host with nothing queued; the 4 s autoplay wait
+      // is then interrupted by a Host tab reload or by leaving the Jam.
+      // The Host's own autoplay is off, so nothing adopts a next song and
+      // the wait really runs.
+      case 'endwait': {
+        const q = host;
+        const nowPlaying = q.panel.target && songOf(world, q.panel.target.videoId);
+        if (nowPlaying) {
+          q.tab.setOpt('autoplayOn', false);
+          world.click(q, 'play'); // the Jam starts paused in these scenarios
+          await world.run(600);
+          world.scrub(q, Math.max(0, nowPlaying.duration - 0.5));
+          await world.run(1200);
+          if (a.how === 'reload') world.reloadTab(q);
+          else await world.leave(q);
+          await world.run(6000);
+        }
+        break;
+      }
+      // The lyrics machine's redirects, driven by injecting the page's song
+      // intents directly (a page pick would carry them through the same
+      // handler): each phase of a fetch is visited deterministically. Songs
+      // fetched before are cached - a redirect to them is a recall - and
+      // never-fetched ones are a fresh search; untitled ones park the machine
+      // in the title wait.
+      case 'lyricsdance': {
+        const unused = [3, 5, 9, 7, 10, 11].map(i => songs.songs[i % songs.songs.length].videoId);
+        const b = songs.songs[8].videoId; // fetched first, cached afterwards
+        const lyricState = () => {
+          for (let i = world.machineLog.length - 1; i >= 0; i--) {
+            const rec = world.machineLog[i];
+            if (rec.kind === 'move' && rec.name === 'lyrics' && rec.owner === `bg-${p.label}`) return rec.to;
+          }
+          return 'idle';
+        };
+        const untilLyrics = async (state, ms = 4000) => {
+          const end = sim.now + ms;
+          while (lyricState() !== state && sim.now < end) await world.run(20);
+          return lyricState() === state;
+        };
+        const song = (videoId, untitled = false) => {
+          const meta = songs.get(videoId);
+          return { kind: 'song', auto: false, song: untitled ? { videoId } : { videoId, title: meta.title, artist: meta.author } };
+        };
+        const pick = videoId => world.panelIntent(p, song(videoId));
+        const pickUntitled = videoId => world.panelIntent(p, song(videoId, true));
+
+        pick(b); // the opening fetch: b is cached from here on
+        await untilLyrics('ready', 8000);
+        if (a.leave) {
+          // clear from each busy state: the title wait, the YTM question,
+          // the LRCLIB search
+          pickUntitled(unused[0]);
+          if (await untilLyrics('finding')) await world.leave(p);
+          await world.run(300);
+          await world.join(p, code);
+          await world.run(500);
+          pick(unused[0]);
+          if (await untilLyrics('asking')) await world.leave(p);
+          await world.run(300);
+          await world.join(p, code);
+          await world.run(500);
+          pick(unused[0]);
+          if (await untilLyrics('searching')) await world.leave(p);
+          await world.run(300);
+          await world.join(p, code);
+          await world.run(500);
+          break;
+        }
+        // find from asking (a fresh song interrupts), then recall from asking
+        pick(unused[0]);
+        if (await untilLyrics('asking')) pick(b);
+        await untilLyrics('ready', 6000);
+        // find from searching (a second fresh song interrupts the first),
+        // then recall from searching
+        pick(unused[1]);
+        if (await untilLyrics('searching')) pick(unused[2]);
+        await untilLyrics('ready', 6000);
+        pick(unused[3]);
+        if (await untilLyrics('searching')) pick(b);
+        await untilLyrics('ready', 6000);
+        // recall from ready (a cached song that is not the current one)
+        pick(unused[2]);
+        await untilLyrics('ready', 4000);
+        // find and recall from finding: an untitled song parks the machine
+        pickUntitled(unused[3]);
+        if (await untilLyrics('finding')) pick(b);
+        await untilLyrics('ready', 6000);
+        pickUntitled(unused[4]);
+        if (await untilLyrics('finding')) pick(unused[5]);
+        await world.run(2500);
+        break;
+      }
       // A room started hours ago: its 12 h TTL is nearly up. The relay
       // deploys mid-room; the Room rebuilds from storage on the next event
       // and the shortened TTL ends it.

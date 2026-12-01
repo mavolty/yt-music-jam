@@ -44,6 +44,11 @@ export function monitor(world, { liveness = true, drift = true, echo = true } = 
       // Version order and uniqueness.
       if (stored?.session?.code !== s.code) { s.code = stored?.session?.code; s.lastV = -1; s.gone = new Set(); }
       const play = stored?.state?.play;
+      // A rejoined worker persists an empty state until its first merge
+      // re-learns the Jam, so its tombstone tracking restarts when that fresh,
+      // play-less state is seen (a same-code rejoin's null-storage window can
+      // be shorter than one sampling tick).
+      if (!play) s.gone = new Set();
       if (play) {
         if (play.v < s.lastV) report('lamport-monotone', peer, `v went ${s.lastV} -> ${play.v}`);
         s.lastV = Math.max(s.lastV, play.v);

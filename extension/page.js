@@ -150,9 +150,13 @@
     if (!v || v.readyState < 2) {
       // YTM can leave a loaded song unstarted (after a queue runs out, or
       // when Chrome blocks autoplay); it only fetches media once told to play.
-      // Not at the song's end, though: that is where the session decides.
+      // Not at the song's end, though: that is where the session decides. A
+      // write this page has already reported as ended counts as the end too:
+      // kicking its unstarted player (after the session's native next reset
+      // YTM to 0:00) would ghost-restart the old song from the top, and the
+      // button would then read Pause while the person means Play.
       const len = songLength();
-      if (target.playing && len && expectedPos() > len - END_HOLD) return holdAtEnd(id, len);
+      if (target.playing && len && (expectedPos() > len - END_HOLD || endedFor === writeKey(target))) return holdAtEnd(id, len);
       if (target.playing && serverNow() >= target.at && (!v || v.paused)) kick();
       return;
     }
@@ -304,7 +308,12 @@
   function togglePlay() {
     const v = video();
     const dur = songLength();
-    if (target.playing && dur && expectedPos() > dur - END_HOLD && (!v || v.paused)) {
+    // Held at the end: Play restarts it, as in YTM. The page's own end report
+    // counts as held too: its expected position can still trail the media's
+    // (the start lead, a clock wobble), and after the session's native next
+    // reset YTM to 0:00 nothing else tells the person's Play apart from a
+    // restart.
+    if (target.playing && dur && (expectedPos() > dur - END_HOLD || endedFor === writeKey(target)) && (!v || v.paused)) {
       intent({ kind: 'play', pos: 0 }); // held at the end: Play restarts it, as in YTM
       return;
     }
