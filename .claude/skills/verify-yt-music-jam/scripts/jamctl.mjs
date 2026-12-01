@@ -297,10 +297,13 @@ async function daemon() {
           extensionId: p.extensionId,
           url: p.page.url(),
           relayOverride: await p.worker.evaluate(() => chrome.storage.local.get('relay').then(s => s.relay)).catch(() => 'worker unreachable'),
+          // content.js draws the panel host on load; without it the content
+          // script died (a load error shows nowhere else).
+          panelHost: await p.page.evaluate(() => Boolean(document.querySelector('#ytm-jam-root'))).catch(() => false),
           jam: await popupStatus(p).catch(e => `status error: ${e.message}`)
         };
       }
-      out.healthy = relayUp && Object.values(out.profiles).every(p => p.variant !== 'unreachable' && p.relayOverride === run.relay);
+      out.healthy = relayUp && Object.values(out.profiles).every(p => p.variant !== 'unreachable' && p.relayOverride === run.relay && p.panelHost);
       return out;
     },
     probe: async ({ who }) => (who ? probe(profiles[who]) : Object.fromEntries(await Promise.all(Object.values(profiles).map(async p => [p.label, await probe(p)])))),
@@ -340,6 +343,20 @@ async function daemon() {
       const label = next ? 'Play next' : 'Add to queue';
       await p.page.locator('ytmusic-popup-container tp-yt-iron-dropdown ytmusic-menu-popup-renderer #items > *', { hasText: label }).first().click({ timeout: 5000 });
       return { queued: videoId, via: label };
+    },
+    // The same song menu on any surface of the current page: Home shelves,
+    // album and playlist rows, the player page's Up next. right=true opens it
+    // with a right-click on the row instead of its ⋮ button.
+    async menuAdd({ who, selector, nth = 0, right, next }) {
+      const p = profiles[who];
+      const row = p.page.locator(selector).filter({ visible: true }).nth(Number(nth));
+      await row.scrollIntoViewIfNeeded({ timeout: 5000 });
+      await row.hover();
+      if (right === 'true' || right === true) await row.click({ button: 'right' });
+      else await row.locator('ytmusic-menu-renderer').last().locator('yt-button-shape button, button').last().click({ force: true });
+      const label = next === 'true' || next === true ? 'Play next' : 'Add to queue';
+      await p.page.locator('ytmusic-popup-container tp-yt-iron-dropdown ytmusic-menu-popup-renderer #items > *', { hasText: label }).first().click({ timeout: 5000 });
+      return { via: label, row: (await row.innerText()).split('\n').slice(0, 2) };
     },
     async pick({ who, query, index = 0 }) {
       const p = profiles[who];
@@ -436,6 +453,41 @@ async function daemon() {
       await row.locator('.acts button').nth(action === 'remove' ? 1 : 0).click({ timeout: 5000 });
       return { [action === 'remove' ? 'removed' : 'playing']: title };
     },
+    // Drag queued row `from` with the mouse and drop it on row `to`'s upper
+    // half, so it lands before that row; --to end drops it after the last row.
+    // --keys true instead presses Alt+Up/Down until the row is at index `to`
+    // (end: the last index).
+    async queueDrag({ who, from, to, keys }) {
+      const p = profiles[who];
+      await commands.panel({ who, open: true, tab: 'queue' });
+      const rows = p.page.locator('#ytm-jam-root .queue li');
+      const titles = () => rows.locator('.t').allTextContents();
+      const before = await titles();
+      const src = rows.nth(Number(from));
+      if (keys === true || keys === 'true') {
+        const last = (await rows.count()) - 1;
+        const steps = (to === 'end' ? last : Number(to)) - Number(from);
+        // The row is redrawn after each move; the moved one keeps focus.
+        for (let i = 0; i < Math.abs(steps); i++) {
+          const row = i === 0 ? src : p.page.locator('#ytm-jam-root .queue li:focus');
+          await row.press(steps < 0 ? 'Alt+ArrowUp' : 'Alt+ArrowDown');
+          await sleep(300);
+        }
+      } else {
+        await src.scrollIntoViewIfNeeded();
+        const a = await src.locator('.t').boundingBox();
+        const count = await rows.count();
+        const dest = to === 'end' ? rows.nth(count - 1) : rows.nth(Number(to));
+        const b = await dest.boundingBox();
+        const y = to === 'end' ? b.y + b.height + 6 : b.y + b.height * 0.25;
+        await p.page.mouse.move(a.x + 10, a.y + a.height / 2);
+        await p.page.mouse.down();
+        for (let i = 1; i <= 8; i++) await p.page.mouse.move(a.x + 10, a.y + a.height / 2 + (y - a.y - a.height / 2) * i / 8);
+        await p.page.mouse.up();
+      }
+      await sleep(800);
+      return { before, after: await titles() };
+    },
     // A real key press on an element inside the Jam panel (focuses it first).
     async panelKey({ who, target, key }) {
       const selector = { input: '.chat-input', send: '.chat-send', 'tab-queue': '#tab-queue', 'tab-chat': '#tab-chat', 'tab-lyrics': '#tab-lyrics' }[target];
@@ -511,6 +563,7 @@ const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest
   seek --who A|B --fraction 0.5    real click on the progress bar
   key --who A|B --key " "          keyboard shortcut on the page (" ", j, k, Shift+ArrowRight ...)
   queue-add --who A|B --query "a-ha take on me" [--next true]   search + song menu "Add to queue"/"Play next"
+  menu-add --who A|B --selector CSS [--nth 0] [--right true] [--next true]   song menu on any row of the current page (⋮ or right-click)
   pick --who A|B --query "abba gimme" [--index 0]               search + click a song title
   panel --who A|B [--open true] [--tab queue|chat|lyrics]   Jam panel state (opens/switches tab with real clicks)
   chat-send --who A|B --text "Halo"                  open Chat tab, type text, press Enter
@@ -518,6 +571,7 @@ const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest
   lyrics --who A|B                                   Lyrics tab state without changing the open tab
   lyrics-shift --who A|B --delta 0.25|-0.25          open Lyrics tab and click + or − with a real click
   queue-act --who A|B --index 0 --action play|remove   click a queued row's ▶ or ✕ in the Jam panel
+  queue-drag --who A|B --from 2 --to 0|end [--keys true]   drag a queued row onto another (or Alt+Up/Down)
   panel-key --who A|B --target input|send|tab-queue|tab-chat|tab-lyrics --key " "   real key press on a panel element
   shot --who A|B --name label [--popup true]   screenshot into the evidence dir
   eval --who A|B --js "<expression>"           evaluate in the YTM page (read-only checks)
