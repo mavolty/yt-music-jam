@@ -118,16 +118,22 @@ export async function savedFolder() {
   });
 }
 
+function commit(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+  });
+}
+
 export async function forgetFolder() {
   const tx = (await db()).transaction('handles', 'readwrite');
   tx.objectStore('handles').delete('extension');
+  return commit(tx);
 }
 
 export async function saveFolder(handle) {
   const tx = (await db()).transaction('handles', 'readwrite');
   tx.objectStore('handles').put(handle, 'extension');
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
-  });
+  return commit(tx);
 }
