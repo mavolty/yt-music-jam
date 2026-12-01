@@ -40,7 +40,10 @@ const M = [
   { name: 'B34 no renumbering when a gap runs out', file: 'background.js', from: '        rest.splice(at, 0, item);\n        rest.forEach((other, i) => place(other, i));', to: '        place(item, order);', test: 'B34', files: ['sim-queue'] },
   { name: 'B35 order register without writer tie-break', file: 'background.js', from: 'newer(orderStamp(incoming), orderStamp(have))', to: 'orderStamp(incoming).v > orderStamp(have).v', test: 'B35', files: ['sim-queue'] },
   { name: 'B36 peer items merged unchecked', file: 'background.js', from: '    if (validItem(id, item)) state.items[id]', to: '    if (true) state.items[id]', test: 'B36', files: ['sim-queue'] },
-  { name: 'B21 play on a stuck tab pauses everyone', file: 'page.js', from: '    if (target.playing && v?.paused) {', to: '    if (false) {', test: 'B21', files: ['sim-songs'] }
+  { name: 'B21 play on a stuck tab pauses everyone', file: 'page.js', from: '    if (target.playing && v?.paused) {', to: '    if (false) {', test: 'B21', files: ['sim-songs'] },
+  { name: 'B40 hostAway derives the alarm from the TTL alone', file: 'relay/worker.js', from: "      : state === 'hostAway' ? Math.min(data.expires, data.hostGoneAt + HOST_GRACE)", to: '      : data.expires', test: 'B40', files: ['sim-relay'] },
+  { name: 'B41 an ended room keeps its alarm armed', file: 'relay/worker.js', from: "    if (due !== null) await this.state.storage.setAlarm(due);\n    else await this.state.storage.deleteAlarm();", to: "    if (due !== null) await this.state.storage.setAlarm(due);\n    else if (this.room.is('empty')) await this.state.storage.deleteAlarm();", test: 'B41', files: ['sim-relay'] },
+  { name: 'B42 rehydration ignores hostGoneAt', file: 'relay/worker.js', from: "        else if (hostGoneAt) this.room.go('HOST_LEFT', { ...this.room.data, hostGoneAt });", to: '', test: 'B42', files: ['sim-relay'] }
 ];
 
 const filter = process.argv[2];
@@ -50,11 +53,14 @@ for (const m of M.filter(m => !filter || m.name.includes(filter))) {
   const dir = mkdtempSync(join(tmpdir(), 'jam-mutant-'));
   const ext = join(dir, 'extension');
   cpSync(join(ROOT, 'extension'), ext, { recursive: true });
-  const src = readFileSync(join(ext, m.file), 'utf8');
+  const relay = m.file.startsWith('relay/');
+  if (relay) cpSync(join(ROOT, 'relay'), join(dir, 'relay'), { recursive: true });
+  const base = relay ? dir : ext;
+  const src = readFileSync(join(base, m.file), 'utf8');
   if (!src.includes(m.from)) { console.log(`BROKEN   ${m.name}: mutation text not found in ${m.file}`); rmSync(dir, { recursive: true }); continue; }
-  writeFileSync(join(ext, m.file), src.replace(m.from, m.to));
+  writeFileSync(join(base, m.file), src.replace(m.from, m.to));
   const r = spawnSync('node', ['--experimental-vm-modules', '--no-warnings', '--test', '--test-name-pattern', m.test, ...m.files.map(f => join(ROOT, 'test/props', `${f}.test.mjs`))], {
-    env: { ...process.env, JAM_EXT: ext, RUNS: process.env.RUNS || '30' }, encoding: 'utf8', timeout: 900000
+    env: { ...process.env, JAM_EXT: ext, ...(relay ? { JAM_RELAY: join(dir, m.file) } : {}), RUNS: process.env.RUNS || '30' }, encoding: 'utf8', timeout: 900000
   });
   // Killed means a named property failed, not that a file failed to load.
   const failed = new RegExp(`^✖ ${m.test}\\b`, 'm').test(r.stdout);

@@ -51,8 +51,13 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
       close(code, reason) {
         if (conn.serverClosed) return;
         conn.serverClosed = true;
-        conn.entry?.sockets.delete(conn);
+        const entry = conn.entry;
+        entry?.sockets.delete(conn);
         down(conn, { close: { code, reason } });
+        // The runtime delivers the close event to the room even when the
+        // server side closed first (a replaced socket, end() closing all).
+        // A socket the room never accepted (a refusal) has no handler.
+        if (entry) withRoom(entry, room => room.webSocketClose(conn.server, code, reason, true)).catch(e => sim.fail('relay', e));
       }
     };
     conn.client = { conn };
@@ -74,9 +79,10 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
     if (conn.serverClosed || !conn.entry) return;
     conn.serverClosed = true;
     conn.entry.sockets.delete(conn);
-    const room = conn.entry.room;
-    (how === 'close' ? room.webSocketClose(conn.server, 1000, '', true) : room.webSocketError(conn.server, new Error(how)))
-      .catch(e => sim.fail('relay', e));
+    const op = room => (how === 'close'
+      ? room.webSocketClose(conn.server, 1000, '', true)
+      : room.webSocketError(conn.server, new Error(how)));
+    withRoom(conn.entry, op).catch(e => sim.fail('relay', e));
   }
 
   function up(conn, frame) {
@@ -88,29 +94,44 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
       if (frame.close) return serverLost(conn, 'close');
       log.frames++;
       if (frame.data.length > MAX_FRAME) log.dropped.push({ at: sim.now, size: frame.data.length });
-      conn.entry.room.webSocketMessage(conn.server, frame.data).catch(e => sim.fail('relay', e));
+      withRoom(conn.entry, room => room.webSocketMessage(conn.server, frame.data)).catch(e => sim.fail('relay', e));
     }, 'net');
   }
 
   function roomFor(roomId) {
     if (rooms.has(roomId)) return rooms.get(roomId);
-    const entry = { sockets: new Set(), storage: new Map(), alarmId: 0, alarmAt: null, room: null };
+    const entry = { sockets: new Set(), storage: new Map(), alarmId: 0, alarmAt: null, room: null, ready: null };
+    rooms.set(roomId, entry);
+    return entry;
+  }
+
+  // The Durable Object state of one room: its storage and hibernating
+  // sockets. blockConcurrencyWhile holds every event back until the callback
+  // settles, as the platform does while a rebuilt Room rehydrates.
+  function makeState(entry) {
     const clone = v => (v === undefined ? undefined : structuredClone(v));
-    entry.room = new Room({
+    return {
       storage: {
         get: async key => clone(entry.storage.get(key)),
         put: async (key, value) => void entry.storage.set(key, clone(value)),
         delete: async key => entry.storage.delete(key),
         deleteAll: async () => entry.storage.clear(),
         getAlarm: async () => entry.alarmAt,
+        // One alarm per room: setAlarm replaces it, deleteAlarm cancels it;
+        // it fires room.alarm() on virtual time.
         setAlarm: async time => {
           if (entry.alarmId) sim.cancel(entry.alarmId);
           entry.alarmAt = time;
           entry.alarmId = sim.schedule(time, () => {
             entry.alarmId = 0;
             entry.alarmAt = null;
-            entry.room.alarm().catch(e => sim.fail('relay', e));
+            withRoom(entry, room => room.alarm()).catch(e => sim.fail('relay', e));
           }, 'relay-alarm');
+        },
+        deleteAlarm: async () => {
+          if (entry.alarmId) sim.cancel(entry.alarmId);
+          entry.alarmId = 0;
+          entry.alarmAt = null;
         }
       },
       getWebSockets: () => [...entry.sockets].map(c => c.server),
@@ -118,10 +139,20 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
         const conn = byServer.get(server);
         conn.entry = entry;
         entry.sockets.add(conn);
+      },
+      blockConcurrencyWhile: fn => {
+        entry.ready = (entry.ready ?? Promise.resolve()).then(fn);
+        return entry.ready;
       }
-    });
-    rooms.set(roomId, entry);
-    return entry;
+    };
+  }
+
+  // An event reaches the room's Room, rebuilding the object first when a
+  // deploy or eviction wiped it (storage, the alarm and hibernating sockets
+  // survive both).
+  function withRoom(entry, op) {
+    const room = entry.room ?? (entry.room = new Room(makeState(entry)));
+    return Promise.resolve(entry.ready).then(() => op(room));
   }
 
   async function connect(url) {
@@ -129,7 +160,7 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
     const match = parsed.pathname.match(/^\/rooms\/([a-f0-9]{32})$/);
     if (!match) throw new Error(`bad relay url ${url}`);
     const entry = roomFor(match[1]);
-    const response = await entry.room.fetch({ url: parsed.href, headers: { get: () => 'websocket' } });
+    const response = await withRoom(entry, room => room.fetch({ url: parsed.href, headers: { get: () => 'websocket' } }));
     const conn = response.webSocket.conn;
     if (!conn.entry) {
       conn.entry = entry; // refused: only the refusal and close remain to deliver
@@ -140,6 +171,15 @@ export async function createRelay(sim, { latency = () => 30, machineHook } = {})
 
   return {
     rooms, log, connect, up,
+    // Evict the Room object the way a relay deploy or the runtime does:
+    // what was persisted stays, the next event rebuilds from it.
+    redeploy(roomId) {
+      const entry = rooms.get(roomId);
+      if (!entry) return false;
+      entry.room = null;
+      entry.ready = null;
+      return true;
+    },
     bind(conn, socket) {
       conn.bound = socket;
       for (const frame of conn.pendingToClient.splice(0)) down(conn, frame);

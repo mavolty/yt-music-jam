@@ -181,6 +181,10 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
 
   function openTab(peer, opts = {}) {
     peer.tab?.dispose();
+    // A fresh tab knows nothing until its worker pushes: keep the mirror
+    // from telling the monitors a Jam is open when nobody told this tab.
+    peer.panel.jam = null;
+    peer.panel.target = null;
     const tab = createTab(sim, rand, songs, { ...peer.tabOpts, ...opts }, {
       skew: peer.skew,
       log: line => peer.log.push(`${sim.now} ${line}`),

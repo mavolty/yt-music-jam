@@ -32,7 +32,12 @@ const action = fc.oneof(
   { weight: 1, arbitrary: fc.record({ t: fc.constant('reload'), p: fc.nat(7) }) },
   { weight: 1, arbitrary: fc.record({ t: fc.constant('drop'), p: fc.nat(7), how: fc.constantFrom('clean', 'silent'), notice: fc.integer({ min: 50, max: 60000 }) }) },
   { weight: 1, arbitrary: fc.record({ t: fc.constant('rejoin'), p: fc.nat(7) }) },
-  { weight: 1, arbitrary: fc.record({ t: fc.constant('hidden'), p: fc.nat(7), on: fc.boolean() }) }
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('hidden'), p: fc.nat(7), on: fc.boolean() }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('joinbad'), p: fc.nat(7) }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('roomttl') }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('hostaway') }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('hostback') }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('hostrejoin'), p: fc.nat(7) }) }
 );
 
 export const scenarioArb = (opts = {}) => fc.record({
@@ -92,6 +97,58 @@ export async function runScenario(spec, { settleMs = 25000, trace = false, hook 
       case 'drop': world.dropNetwork(p, a.how, a.notice, a.how === 'silent' ? a.notice * 2 : undefined); break;
       case 'rejoin': if (p !== host) { await world.leave(p); await world.run(500); await world.join(p, code); } break;
       case 'hidden': p.tab.setOpt('hidden', a.on); break;
+      // A code nobody ever started: the relay has no room for it.
+      case 'joinbad': if (p !== host) await world.join(p, 'ZZZZ99'); break;
+      // A room started hours ago: its 12 h TTL is nearly up. The relay
+      // deploys mid-room; the Room rebuilds from storage on the next event
+      // and the shortened TTL ends it.
+      case 'roomttl': {
+        const roomId = world.stored(host)?.session?.roomId;
+        const entry = roomId && world.relay.rooms.get(roomId);
+        const meta = entry?.room && entry.storage.get('meta');
+        if (meta && !meta.ended) {
+          entry.storage.set('meta', { ...meta, expires: sim.now + 2000 });
+          world.relay.redeploy(roomId);
+        }
+        break;
+      }
+      // The host's connection dies and the worker stays down past the grace;
+      // a guest rejoins meanwhile, then knocks on the ended room.
+      case 'hostaway': {
+        world.dropNetwork(host, 'clean', 150);
+        await world.run(100);
+        if (host.worker) { host.worker.timers.dispose(); host.worker = null; }
+        await world.run(400);
+        const awayGuest = peers.find(q => q !== host);
+        await world.leave(awayGuest);
+        await world.run(300);
+        await world.join(awayGuest, code);
+        await world.run(31500);
+        await world.join(awayGuest, code);
+        break;
+      }
+      // The host flaps: a silent drop reconnects while the relay still holds
+      // the old socket, then a clean drop plus worker restart lands in the
+      // host-away window, and the host comes back inside the grace.
+      case 'hostback': {
+        world.dropNetwork(host, 'silent', 800, 60000);
+        await world.run(1500);
+        world.dropNetwork(host, 'clean', 150);
+        await world.run(100);
+        await world.restartWorker(host, 150);
+        const backGuest = peers.find(q => q !== host);
+        await world.leave(backGuest);
+        await world.run(200);
+        await world.join(backGuest, code);
+        await world.run(2000);
+        break;
+      }
+      // The host ends the Jam and then knocks on it again.
+      case 'hostrejoin':
+        await world.leave(p);
+        await world.run(800);
+        await world.join(p, code);
+        break;
     }
     await world.run(wait);
   }
