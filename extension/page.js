@@ -570,6 +570,10 @@
   // The button shows this player's state, so pressing play on a player that
   // is stuck while the Jam plays means "let me hear it", not "pause everyone".
   // Playing here, inside the click, also satisfies Chrome's autoplay rule.
+  // This player's position, only while it holds the Jam's song: a player
+  // still loading the next song holds the old one's time.
+  const ownPosition = () => (currentId() === target?.videoId ? video()?.currentTime : undefined);
+
   function togglePlay() {
     const v = video();
     const dur = songLength();
@@ -672,8 +676,8 @@
   if (mediaSession?.setActionHandler) {
     const original = mediaSession.setActionHandler.bind(mediaSession);
     const routes = {
-      play: () => intent({ kind: 'play', pos: video()?.currentTime }),
-      pause: () => intent({ kind: 'pause', pos: video()?.currentTime }),
+      play: () => intent({ kind: 'play', pos: ownPosition() }),
+      pause: () => intent({ kind: 'pause', pos: ownPosition() }),
       nexttrack: () => intent({ kind: 'next' }),
       previoustrack: () => intent({ kind: 'prev' }),
       seekto: details => intent({ kind: 'seek', pos: details.seekTime }),

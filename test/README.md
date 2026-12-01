@@ -114,6 +114,7 @@ Every bug fixed in this project, and every one this work found, has a property t
 | A silent reconnect kept the old partners, and the panel never said "Reconnecting…" | this work | B87 |
 | A storage failure during an update check left the popup without an answer; the update's reload raced the restore | this work | B88 |
 | Play or Pause while a new song loaded sent the old song's position | this work | B89 |
+| The OS media keys still sent the old song's position while a new song loaded (found in review) | this work | B71 (`sim-page`) |
 | Chat history to late joiners, newest 200, invalid messages | chat review | B16 (`sim-chat-lyrics`) |
 | Lyrics "loading" forever, 429 cached, timeouts | lyrics review | B18 |
 | Indonesian tags, `(official) ft` emptied, LRC stamp overflow (found by fast-check) | lyrics review, this work | `lyrics.test.mjs` |
@@ -124,7 +125,7 @@ Every bug fixed in this project, and every one this work found, has a property t
 A property that also passes on the buggy code proves nothing, so each was run against the bug:
 
 - **Old commits** (`JAM_EXT=<old checkout>/extension npm test`): on `9f1b003` (before this work) B11, B14 and B19-B31 fail; on `2ee3a4e` (before the miniplayer fix) B01, B02, B06 fail; on `7958433` B06 fails. Fixes made before the current design (`a12a892`) cannot run in this harness.
-- **Mutants** (`node --experimental-vm-modules test/sim/mutants.mjs`): copies of today's code with one fix reverted, for fixes that never had a buggy commit (made during review) and for the rest. All 86 are killed (`mutants.mjs` counts a kill only when the named property fails). Several survived at first, and each led to a stronger property: B19 (the repeated "ended" masked a missing stop timer), B14 (the press came after the restarted worker had caught up; acting at once then found a real bug, presses lost during a worker restart), B08 (no concurrent traffic to deliver a stale frame), B22 (the model never kept YTM's "ended" state; it now does either, as seen live), B11 and B27 (their windows are narrow; the properties now aim at them: a first click landing before the second, and YTM moving the player right after a catch-up seek).
+- **Mutants** (`node --experimental-vm-modules test/sim/mutants.mjs`): copies of today's code with one fix reverted, for fixes that never had a buggy commit (made during review) and for the rest. All 87 are killed (`mutants.mjs` counts a kill only when the named property fails). Several survived at first, and each led to a stronger property: B19 (the repeated "ended" masked a missing stop timer), B14 (the press came after the restarted worker had caught up; acting at once then found a real bug, presses lost during a worker restart), B08 (no concurrent traffic to deliver a stale frame), B22 (the model never kept YTM's "ended" state; it now does either, as seen live), B11 and B27 (their windows are narrow; the properties now aim at them: a first click landing before the second, and YTM moving the player right after a catch-up seek).
 
 `sim-fuzz.test.mjs` is the model-based property over all of it: random Jams of 2-6 people with random networks, browsers and actions, every invariant above.
 

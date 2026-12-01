@@ -61,15 +61,16 @@ test('B61 seeks while paused or at the start barrier never feed seek-lead learni
     const before = peer.tab.context.__jamDebug?.seekLead;
     assert.ok(Number.isFinite(before), 'seekLead initialized');
     const mcBefore = peer.tab.mcTicks;
+    // Real input on the host's player bar: Pause, a progress-bar seek, Play.
     if (how === 'paused') {
-      j.world.panelIntent(peer, { kind: 'pause' });
+      j.world.click(peer, 'play');
       await j.world.run(600);
-      j.world.panelIntent(peer, { kind: 'seek', pos: Math.min(20, song.duration / 2) });
+      j.world.scrub(peer, Math.min(20, song.duration / 2));
       await j.world.run(60);
-      j.world.panelIntent(peer, { kind: 'play' });
+      j.world.click(peer, 'play');
       await j.world.run(900);
     } else {
-      j.world.panelIntent(peer, { kind: 'seek', pos: Math.min(25, song.duration / 2) });
+      j.world.scrub(peer, Math.min(25, song.duration / 2));
       await j.world.run(900);
       assert.ok(peer.tab.mcTicks > mcBefore, 'actually entered the start barrier');
     }
@@ -335,4 +336,33 @@ test('B70 Play/Pause on a player that is playing pauses everyone, in any phase',
     for (const r of j.peers) assert.equal(j.play(r).playing, false, `${r.label}: the press on ${p.label} paused the Jam`);
     assert.deepEqual(j.errors(), []);
   }), { numRuns: Math.max(RUNS, 60) });
+});
+
+// Found in review: B89 fixed the player bar's Play/Pause, but the OS media
+// keys still sent the old song's position while a new song was loading.
+test('B71 media keys never send the old song position while a new song loads', async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1e9 }), fc.constantFrom('pause', 'play'), fc.double({ min: 0.4, max: 0.65, noNaN: true }), async (seed, mode, frac) => {
+    const j = await jam({ seed, peers: 2, tabs: [{ stallRate: 0, navDelay: [40, 40] }, { stallRate: 0, navDelay: [40, 40] }] });
+    const [host, guest] = j.peers;
+    const song1 = j.play(host).videoId;
+    const song2 = j.world.songs.songs[3].videoId;
+    const oldPos = Math.floor(j.song(song1).duration * frac);
+    j.world.scrub(host, oldPos);
+    assert.ok(await j.world.until(() => j.world.player(guest).videoId === song1 && j.world.player(guest).time >= oldPos - 1 && !j.world.player(guest).paused, 6000), 'guest playing song 1');
+    guest.tab.setOpt('navDelay', [3000, 3000]);
+    j.world.pick(host, song2);
+    if (mode === 'play') {
+      await j.world.run(300);
+      j.world.panelIntent(host, { kind: 'pause', pos: 0 }); // setup: the Jam paused near song 2's start
+    }
+    assert.ok(await j.world.until(() => guest.panel.target?.videoId === song2 && guest.panel.target.playing === (mode === 'pause'), 2000), 'guest has song 2 as its target');
+    assert.equal(j.world.player(guest).videoId, song1, 'guest video still on song 1');
+    j.world.mediaKey(guest, mode);
+    await j.world.run(1000);
+    const play = j.play(host);
+    assert.equal(play.videoId, song2);
+    assert.equal(play.playing, mode === 'play');
+    assert.ok(play.pos < Math.min(10, oldPos - 5), `old song's position (${play.pos.toFixed(1)} s) leaked onto the new song`);
+    assert.deepEqual(j.errors(), []);
+  }), { numRuns: RUNS });
 });
