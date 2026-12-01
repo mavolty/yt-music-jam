@@ -64,7 +64,9 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
   const relayLatency = latency || (() => rand.int(10, 120));
   // Machine reports from every context: { kind, name, from, event, to, owner, at }.
   const machineLog = [];
-  const machineHook = owner => event => machineLog.push({ ...event, owner, at: sim.now });
+  // `alive`: a stopped worker runs nothing in Chrome; a report from one means
+  // the simulation let dead code run (the monitor flags it).
+  const machineHook = (owner, alive = () => true) => event => machineLog.push({ ...event, owner, at: sim.now, ...(alive() ? {} : { dead: true }) });
   const relay = await createRelay(sim, { latency: relayLatency, machineHook: machineHook('relay') });
   const world = { sim, rand, songs, relay, peers: [], machineLog };
 
@@ -73,7 +75,9 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     let storageAt = 0;
     const storageDelay = fn => new Promise(resolve => {
       storageAt = Math.max(storageAt, sim.now + rand.int(1, 25));
-      sim.schedule(storageAt, () => resolve(fn()), `storage-${peer.label}`);
+      // A write already issued lands even if the worker stops meanwhile (the
+      // browser does it); the worker's code waiting on it never resumes.
+      sim.schedule(storageAt, () => { const value = fn(); if (!t.dead) resolve(value); }, `storage-${peer.label}`);
     });
     const chrome = {
       storage: { local: storageArea(peer.local, storageDelay), session: storageArea(peer.session, storageDelay) },
@@ -100,8 +104,8 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
         .then(respond => {
           if (respond === 'hang') return;
           respond ||= { ok: false, status: 404, json: async () => null, text: async () => '' };
-          sim.after(rand.int(20, 300), () => resolve(respond), `bg-${peer.label}`);
-        }, error => sim.after(rand.int(20, 300), () => reject(error), `bg-${peer.label}`));
+          sim.after(rand.int(20, 300), () => !t.dead && resolve(respond), `bg-${peer.label}`);
+        }, error => sim.after(rand.int(20, 300), () => !t.dead && reject(error), `bg-${peer.label}`));
     });
     const AbortSignal = {
       timeout(ms) {
@@ -125,7 +129,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     });
     context.self = context;
     context.globalThis = context;
-    context[MACHINE_HOOK] = machineHook(`bg-${peer.label}`);
+    context[MACHINE_HOOK] = machineHook(`bg-${peer.label}`, () => peer.worker?.context === context);
     peer.worker = { chrome, timers: t, context };
     await loadModule(join(EXT, 'background.js'), context);
   }
@@ -282,6 +286,21 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     chat(peer, text) { touch(peer); post(peer, { type: 'chat', text }); },
     lyricsShift(peer, delta) { touch(peer); post(peer, { type: 'lyrics-shift', videoId: peer.panel.lyrics?.videoId, delta }); },
     // `during(fn, ms)`: run fn ms after the worker stops (a press mid-restart).
+    // The worker stops running (Chrome ended it, or the laptop slept) without
+    // anyone telling the relay: its socket gets no more callbacks and its
+    // ports close, but the network decides what the relay hears. A worker
+    // that only lost its timers would still run socket and port handlers.
+    freezeWorker(peer) {
+      const w = peer.worker;
+      if (!w) return;
+      w.timers.dispose();
+      peer.worker = null;
+      const ws = peer.ws;
+      peer.ws = null;
+      if (ws) { ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; ws.readyState = 3; }
+      for (const port of peer.workerPorts) port.disconnect();
+      peer.workerPorts = [];
+    },
     async restartWorker(peer, downMs = 300, during) {
       await killWorker(peer);
       if (during) sim.after(during.ms, during.fn, 'test');

@@ -59,8 +59,7 @@ test('B47 a popup asking during the restore window hears the restored Jam', asyn
     const j = await jam({ seed, peers: n });
     const p = j.guests[0];
     const oldCode = j.world.stored(p)?.session?.code;
-    p.worker.timers.dispose();
-    p.worker = null;
+    j.world.freezeWorker(p);
     const down = 200;
     let reply = null;
     await j.world.restartWorker(p, down, { ms: down + 1, fn: () => { j.world.popup(p, { type: 'status-probe' }).then(r => { reply = r; }); } });

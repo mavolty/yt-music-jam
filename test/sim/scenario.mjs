@@ -230,7 +230,7 @@ export async function runScenario(spec, { settleMs = 25000, trace = false, hook,
       case 'hostaway': {
         world.dropNetwork(host, 'clean', 150);
         await world.run(100);
-        if (host.worker) { host.worker.timers.dispose(); host.worker = null; }
+        world.freezeWorker(host);
         await world.run(400);
         const awayGuest = peers.find(q => q !== host);
         await world.leave(awayGuest);

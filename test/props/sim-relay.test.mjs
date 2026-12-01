@@ -21,8 +21,7 @@ const roomOf = (world, peer) => {
 async function hostLeaves(world, j) {
   world.dropNetwork(j.host, 'clean', 150);
   await world.run(100);
-  j.host.worker.timers.dispose();
-  j.host.worker = null;
+  world.freezeWorker(j.host);
   await world.run(500);
 }
 

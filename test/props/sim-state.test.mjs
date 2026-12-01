@@ -72,8 +72,7 @@ test('B15 presence follows people leaving, and the Host ends the Jam for all', a
       j.world.dropNetwork(j.host, 'clean', 200);
       // The host's own worker would reconnect; keep it away by stopping it.
       await j.world.run(100);
-      j.host.worker.timers.dispose();
-      j.host.worker = null;
+      j.world.freezeWorker(j.host);
       await j.world.run(how === 'host-gone' ? 33000 : 10000);
       for (const q of j.peers.slice(1)) assert.equal((await j.world.status(q)).status, how === 'host-gone' ? 'ended' : 'live', `${q.label} after the host was gone`);
     }

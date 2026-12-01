@@ -17,8 +17,7 @@ const roomOf = (world, peer) => {
 async function hostLeaves(world, j) {
   world.dropNetwork(j.host, 'clean', 150);
   await world.run(100);
-  j.host.worker.timers.dispose();
-  j.host.worker = null;
+  world.freezeWorker(j.host);
   await world.run(500);
 }
 
@@ -203,8 +202,7 @@ test('B79 replaced sockets in CLOSING are ignored by presence, forwarding, still
     // so the room enters hostAway immediately.
     w.dropNetwork(host, 'clean', 5);
     await w.run(10);
-    host.worker.timers.dispose();
-    host.worker = null;
+    w.freezeWorker(host);
     await w.run(1000);
     assert.ok(room.storage.get('hostGoneAt'), 'stillHere counted replaced socket and missed HOST_LEFT');
     await w.run(GRACE + 1000);
@@ -562,8 +560,7 @@ test('B88 refreshUpdate() survives storage rejection and reload-after-update awa
 
       // Part B: reload-after-update arriving mid-restore waits for restoring before leaving.
       const h = j.host;
-      h.worker.timers.dispose();
-      h.worker = null;
+      j.world.freezeWorker(h);
       const down = 150;
       await j.world.restartWorker(h, down, {
         ms: down + 1,

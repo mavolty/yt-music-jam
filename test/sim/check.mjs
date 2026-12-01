@@ -35,6 +35,8 @@ export function monitor(world, { liveness = true, drift = true, echo = true } = 
     // not list. Every transition must be one somebody designed.
     for (const rec of world.machineLog.slice(machineSeen)) {
       if (rec.kind === 'refused') report('illegal-transition', null, `${rec.owner} ${rec.name}: ${rec.from} --${rec.event}--> (none)`);
+      // dead-worker-ran: the simulation must stop a stopped worker entirely.
+      if (rec.dead) report('dead-worker-ran', null, `${rec.owner} ${rec.name}: ${rec.from} --${rec.event}--> after the worker stopped`);
     }
     machineSeen = world.machineLog.length;
     const now = sim.now;
