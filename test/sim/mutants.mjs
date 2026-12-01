@@ -31,6 +31,15 @@ const M = [
   { name: 'B30 end-window restart while still playing', file: 'page.js', from: 'expectedPos() > dur - END_HOLD && (!v || v.paused)) {', to: 'expectedPos() > dur - END_HOLD) {', test: 'B30', files: ['sim-songs'] },
   { name: 'B31 Play on a starting player sends pause', file: 'page.js', from: '      if (serverNow() > target.at + 1000) rawPlay();\n      return;', to: '      if (serverNow() > target.at + 1000) return void rawPlay();', test: 'B31', files: ['sim-songs'] },
   { name: 'B19 no stop when nothing comes next', file: 'background.js', from: '      setTimeout(stopIfStill, END_STOP_AFTER);', to: '', test: 'B19', files: ['sim-songs'] },
+  { name: 'B32 right-click menu row not remembered', file: 'page.js', from: 'const row = [anchored, menuRow].find(', to: 'const row = [anchored].find(', test: 'B32', files: ['sim-queue'] },
+  { name: 'B32 untitled songs never looked up', file: 'background.js', from: '    if ((item.title && item.artist) || metaAsked.has(item.id) || !port) continue;', to: '    continue;', test: 'B32', files: ['sim-queue'] },
+  { name: 'B32 lookups asked once per song, not per item', file: 'background.js', from: '    if ((item.title && item.artist) || metaAsked.has(item.id) || !port) continue;\n    metaAsked.add(item.id);', to: '    if ((item.title && item.artist) || metaAsked.has(item.videoId) || !port) continue;\n    metaAsked.add(item.videoId);', test: 'B32', files: ['sim-queue'] },
+  { name: 'B32 a failed lookup never retried', file: 'page.js', from: 'for (const wait of META_RETRY) {', to: 'for (const wait of [0]) {', test: 'B32b', files: ['sim-queue'] },
+  { name: 'B33 queue items merge first-write-wins', file: 'background.js', from: '  if (newer(orderStamp(incoming), orderStamp(have))) {', to: '  if (false) {', test: 'B33', files: ['sim-queue'] },
+  { name: 'B33 lamport ignores item versions', file: 'background.js', from: '  for (const item of Object.values(state.items)) lamport = Math.max(lamport, orderStamp(item).v);', to: '', test: 'B33', files: ['sim-queue'] },
+  { name: 'B34 no renumbering when a gap runs out', file: 'background.js', from: '        rest.splice(at, 0, item);\n        rest.forEach((other, i) => place(other, i));', to: '        place(item, order);', test: 'B34', files: ['sim-queue'] },
+  { name: 'B35 order register without writer tie-break', file: 'background.js', from: 'newer(orderStamp(incoming), orderStamp(have))', to: 'orderStamp(incoming).v > orderStamp(have).v', test: 'B35', files: ['sim-queue'] },
+  { name: 'B36 peer items merged unchecked', file: 'background.js', from: '    if (validItem(id, item)) state.items[id]', to: '    if (true) state.items[id]', test: 'B36', files: ['sim-queue'] },
   { name: 'B21 play on a stuck tab pauses everyone', file: 'page.js', from: '    if (target.playing && v?.paused) {', to: '    if (false) {', test: 'B21', files: ['sim-songs'] }
 ];
 

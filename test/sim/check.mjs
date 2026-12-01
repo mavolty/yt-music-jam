@@ -28,8 +28,15 @@ export function monitor(world, { liveness = true, drift = true, echo = true } = 
   };
   for (const peer of world.peers) per.set(peer, { blockedSince: null, toastKeys: new Set(), hearKey: null, hearSince: 0, stuckSince: null, stuckKey: null, driftSince: null, lastV: -1, code: null, gone: new Set(), intentsSeen: 0, toastSeen: 0 });
 
+  let machineSeen = 0;
   function sample() {
     stats.samples++;
+    // illegal-transition: no machine is ever sent an event its state does
+    // not list. Every transition must be one somebody designed.
+    for (const rec of world.machineLog.slice(machineSeen)) {
+      if (rec.kind === 'refused') report('illegal-transition', null, `${rec.owner} ${rec.name}: ${rec.from} --${rec.event}--> (none)`);
+    }
+    machineSeen = world.machineLog.length;
     const now = sim.now;
     for (const peer of world.peers) {
       const s = per.get(peer);
@@ -150,9 +157,11 @@ export function converged(world) {
   const live = world.peers.filter(p => isLive(world, p));
   const codes = new Set(live.map(p => p.session.get('jam').session.code));
   if (codes.size > 1) problems.push(`peers in different Jams: ${[...codes]}`);
+  // The queue as people see it: its sequence, and each song's title.
+  const queueOf = s => Object.values(s.items).sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : 1)).map(i => [i.id, i.title, i.artist]);
   const view = p => {
     const s = p.session.get('jam').state;
-    return JSON.stringify({ play: s.play, items: Object.keys(s.items).sort(), gone: Object.keys(s.gone).sort(), shift: s.lyricsShift });
+    return JSON.stringify({ play: s.play, queue: queueOf(s), gone: Object.keys(s.gone).sort(), shift: s.lyricsShift });
   };
   const views = new Map(live.map(p => [p.label, view(p)]));
   if (new Set(views.values()).size > 1) problems.push(`state differs: ${[...views].map(([l, v]) => `${l}=${v.slice(0, 160)}`).join(' || ')}`);
@@ -164,6 +173,16 @@ export function converged(world) {
     const others = live.filter(o => o !== p).length;
     const partners = p.panel.jam?.partners?.length ?? -1;
     if (partners !== others) problems.push(`${p.label} shows ${partners} partners, ${others} live`);
+  }
+  // queue-titled: every queued song ends up named, with its own name.
+  for (const p of live) {
+    for (const [id, title, artist] of queueOf(p.session.get('jam').state)) {
+      const song = songOf(world, p.session.get('jam').state.items[id].videoId);
+      if (!title) problems.push(`${p.label} queue item ${id.slice(0, 8)} (${song?.videoId}) has no title`);
+      else if (song && (title !== song.title || artist !== song.author)) problems.push(`${p.label} queue item ${song.videoId} named "${title}" / "${artist}", not "${song.title}" / "${song.author}"`);
+    }
+    const shown = (p.panel.jam?.queue || []).map(i => i.id).join();
+    if (shown !== queueOf(p.session.get('jam').state).map(([id]) => id).join()) problems.push(`${p.label} panel shows the queue in another order than its state`);
   }
   const now = world.sim.now;
   for (const p of live) {

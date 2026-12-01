@@ -3,7 +3,8 @@
 // bars, and the real extension/page.js loaded into it.
 import vm from 'node:vm';
 import { join } from 'node:path';
-import { EXT, loadScript, makeDate, timers } from './core.mjs';
+import { existsSync } from 'node:fs';
+import { EXT, loadScript, makeDate, timers, MACHINE_HOOK } from './core.mjs';
 
 export const TO_PAGE = 'ytm-jam:to-page';
 export const FROM_PAGE = 'ytm-jam:from-page';
@@ -45,10 +46,11 @@ export function catalog(rand, n = 12) {
 //   variant 'classic'|'miniplayer', autoplayOn, strictAutoplay (Chrome blocks
 //   play until a click), cueChance (a load stays unstarted), stallRate (stalls
 //   per second of playback), hidden (background tab: timers clamp to 1 s),
-//   navDelay/loadDelay [min,max] ms.
-export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log }) {
+//   navDelay/loadDelay [min,max] ms, apiFail (chance YTM's own API call fails),
+//   apiFailFirst (the first that many API calls for each song fail).
+export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log, machineHook }) {
   const o = {
-    variant: 'classic', autoplayOn: true, strictAutoplay: false, cueChance: 0, stallRate: 0,
+    variant: 'classic', autoplayOn: true, strictAutoplay: false, cueChance: 0, stallRate: 0, apiFail: 0, apiFailFirst: 0,
     hidden: false, navDelay: [40, 500], loadDelay: [80, 1500], seekDelay: [20, 250],
     ...opts
   };
@@ -314,6 +316,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
   const playerEl = el('HTMLElement', 'div', { id: 'movie_player', props: { ...api, classList: { contains: () => false }, querySelector: s => (s === 'video' ? videoEl : null) } });
 
   const rows = new Map(); // videoId -> row node for queue menus
+  const apiCalls = new Map(); // videoId -> API calls so far
   const dropdown = { positionTarget: null, close() {} };
   const appNavigator = {
     navigate(endpoint) {
@@ -368,11 +371,30 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     },
     addEventListener: on(listeners.window),
     removeEventListener: off(listeners.window),
-    fetch: async () => ({ ok: false, status: 503, json: async () => null }),
+    // YTM's own API, as the page calls it: only /next answers (a song's title
+    // and artist, in the Up next panel shape); everything else fails.
+    fetch: (url, init) => new Promise(resolve => {
+      const fail = { ok: false, status: 503, json: async () => null };
+      sim.after(rand.int(50, 600), () => {
+        if (pageTimers.dead) return;
+        let body = null;
+        try { body = JSON.parse(init?.body || 'null'); } catch {}
+        const s = String(url).startsWith('/youtubei/v1/next') && songs.get(body?.videoId);
+        const calls = apiCalls.get(s?.videoId) || 0;
+        apiCalls.set(s?.videoId, calls + 1);
+        if (!s || calls < o.apiFailFirst || rand.chance(o.apiFail)) return resolve(fail);
+        const panel = { videoId: s.videoId, title: { runs: [{ text: s.title }] }, shortBylineText: { runs: [{ text: s.author }] } };
+        resolve({ ok: true, status: 200, json: async () => ({ contents: [{ playlistPanelVideoRenderer: panel }] }) });
+      }, 'net');
+    }),
+    ytcfg: { get: key => (key === 'INNERTUBE_CONTEXT' ? { client: { clientName: 'WEB_REMIX' } } : undefined) },
     AbortSignal: { timeout: () => ({ aborted: false, addEventListener() {} }) },
     JSON, Math, Promise
   });
 
+  context[MACHINE_HOOK] = machineHook;
+  // Older checkouts (JAM_EXT) have no machine-main.js; the manifest loads it first.
+  if (existsSync(join(EXT, 'machine-main.js'))) loadScript(join(EXT, 'machine-main.js'), context);
   loadScript(join(EXT, 'page.js'), context);
   // YTM (re)registers its media session handlers after load.
   for (const action of ['play', 'pause', 'nexttrack', 'previoustrack', 'seekto', 'seekforward', 'seekbackward']) {
@@ -441,22 +463,46 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
       activate();
       app.inst.navigator.navigate({ watchEndpoint: { videoId } });
     },
-    // "Add to queue" / "Play next" in a song's menu.
-    queueMenu(videoId, next = false) {
+    // "Add to queue" / "Play next" in a song's menu, opened from a surface:
+    //   list    a search or playlist row, by its ⋮ button (the dropdown is
+    //           anchored inside the row)
+    //   context the same row, by a right-click: the dropdown is anchored to a
+    //           floating point, not the row
+    //   upnext  the player page's Up next list, by ⋮
+    //   shelf   a Home shelf card, by a right-click
+    //   unlinked a list row whose artist has no link ("Song • Someone"), by ⋮
+    //   bare    a right-click on something that is no known row
+    queueMenu(videoId, next = false, how = 'list') {
       const s = songs.get(videoId);
-      const row = el('HTMLElement', 'ytmusic-responsive-list-item-renderer', {
-        selectors: ['ytmusic-responsive-list-item-renderer'],
-        props: { data: { flexColumns: [
+      const artistRun = { text: s.author, navigationEndpoint: { browseEndpoint: { browseEndpointContextSupportedConfigs: { browseEndpointContextMusicConfig: { pageType: 'MUSIC_PAGE_TYPE_ARTIST' } } } } };
+      const shapes = {
+        list: ['ytmusic-responsive-list-item-renderer', { playlistItemData: { videoId }, flexColumns: [
           { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: s.title }] } } },
-          { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: s.author }] } } }
-        ] } }
-      });
-      dropdown.positionTarget = row;
+          { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Song' }, { text: ' • ' }, artistRun] } } }
+        ] }],
+        upnext: ['ytmusic-player-queue-item', { videoId, title: { runs: [{ text: s.title }] }, shortBylineText: { runs: [{ text: s.author }] }, thumbnail: { thumbnails: [{ url: `https://img/${videoId}` }] } }],
+        shelf: ['ytmusic-two-row-item-renderer', { title: { runs: [{ text: s.title }] }, subtitle: { runs: [{ text: 'Song' }, { text: ' • ' }, artistRun] }, navigationEndpoint: { watchEndpoint: { videoId } } }],
+        unlinked: ['ytmusic-responsive-list-item-renderer', { playlistItemData: { videoId }, flexColumns: [
+          { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: s.title }] } } },
+          { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Song' }, { text: ' • ' }, { text: s.author }] } } }
+        ] }],
+        bare: ['div', null]
+      };
+      const [tag, data] = shapes[how === 'context' ? 'list' : how];
+      const row = el('HTMLElement', tag, { selectors: data ? [tag] : [], props: data ? { data } : {} });
+      const button = el('HTMLElement', 'button', { parent: row });
       rows.set(videoId, row);
+      if (how === 'list' || how === 'upnext' || how === 'unlinked') {
+        userEvent('click', [button, row]); // opens the menu; nothing the page captures
+        dropdown.positionTarget = button;
+      } else {
+        userEvent('contextmenu', [row]);
+        dropdown.positionTarget = el('HTMLElement', 'div', {});
+      }
       const item = el('HTMLElement', 'ytmusic-menu-service-item-renderer', {
         props: { data: { serviceEndpoint: { queueAddEndpoint: { queueTarget: { videoId }, queueInsertPosition: next ? 'INSERT_AFTER_CURRENT_VIDEO' : 'INSERT_AT_END' } } } }
       });
-      const event = userEvent('click', [item, row]);
+      const event = userEvent('click', [item]);
       return event.stopped ? 'captured' : 'native';
     },
     mediaKey(action, details = {}) {

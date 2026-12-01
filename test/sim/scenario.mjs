@@ -9,7 +9,8 @@ const peerOpts = fc.record({
   variant: fc.constantFrom('classic', 'miniplayer'),
   cueChance: fc.constantFrom(0, 0, 0.3),
   stallRate: fc.constantFrom(0, 0, 0.05),
-  hidden: fc.boolean()
+  hidden: fc.boolean(),
+  apiFail: fc.constantFrom(0, 0, 0.3)
 });
 
 const action = fc.oneof(
@@ -17,7 +18,8 @@ const action = fc.oneof(
   { weight: 3, arbitrary: fc.record({ t: fc.constant('key'), p: fc.nat(7), key: fc.constantFrom(' ', 'j', 'k', 'l', 'N', 'P'), shift: fc.boolean() }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant('scrub'), p: fc.nat(7), frac: fc.oneof(fc.double({ min: 0, max: 1.05, noNaN: true }), fc.constant(''), fc.constant('abc')) }) },
   { weight: 4, arbitrary: fc.record({ t: fc.constant('pick'), p: fc.nat(7), song: fc.nat(11) }) },
-  { weight: 4, arbitrary: fc.record({ t: fc.constant('queue'), p: fc.nat(7), song: fc.nat(11), next: fc.boolean() }) },
+  { weight: 4, arbitrary: fc.record({ t: fc.constant('queue'), p: fc.nat(7), song: fc.nat(11), next: fc.boolean(), how: fc.constantFrom('list', 'list', 'context', 'upnext', 'shelf', 'unlinked', 'bare') }) },
+  { weight: 3, arbitrary: fc.record({ t: fc.constant('move'), p: fc.nat(7), i: fc.nat(9), before: fc.option(fc.nat(9)) }) },
   { weight: 2, arbitrary: fc.record({ t: fc.constant('jump'), p: fc.nat(7), i: fc.nat(5) }) },
   { weight: 2, arbitrary: fc.record({ t: fc.constant('remove'), p: fc.nat(7), i: fc.nat(5) }) },
   { weight: 2, arbitrary: fc.record({ t: fc.constant('media'), p: fc.nat(7), action: fc.constantFrom('play', 'pause', 'nexttrack', 'previoustrack', 'seekto'), frac: fc.double({ min: 0, max: 1, noNaN: true }) }) },
@@ -75,7 +77,8 @@ export async function runScenario(spec, { settleMs = 25000, trace = false, hook 
       case 'key': leak(`key ${a.shift ? 'shift+' : ''}${a.key}`, world.key(p, a.key, { shiftKey: a.shift })); break;
       case 'scrub': world.scrub(p, typeof a.frac === 'number' ? (song ? a.frac * song.duration : a.frac * 100) : a.frac); break;
       case 'pick': world.pick(p, songs.songs[a.song % songs.songs.length].videoId); break;
-      case 'queue': leak('queue menu', world.queueMenu(p, songs.songs[a.song % songs.songs.length].videoId, a.next)); break;
+      case 'queue': leak('queue menu', world.queueMenu(p, songs.songs[a.song % songs.songs.length].videoId, a.next, a.how)); break;
+      case 'move': if (queue.length) world.panelIntent(p, { kind: 'move', id: queue[a.i % queue.length].id, before: a.before === null ? null : queue[a.before % queue.length].id }); break;
       case 'jump': if (queue.length) world.panelIntent(p, { kind: 'jump', id: queue[a.i % queue.length].id }); break;
       case 'remove': if (queue.length) world.panelIntent(p, { kind: 'remove', id: queue[a.i % queue.length].id }); break;
       case 'media': world.mediaKey(p, a.action, { seekTime: song ? a.frac * song.duration : 0 }); break;

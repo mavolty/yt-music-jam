@@ -4,7 +4,11 @@
 //   play  – last-writer-wins register ordered by (v, by). Its `trail` holds
 //           the songs played before this one, newest last, so the Jam
 //           history always wins or loses together with Now playing.
-//   items – queue entries keyed by id, ordered by (order, id)
+//   items – queue entries keyed by id, ordered by (order, id). Besides its
+//           fixed song, each holds two registers: `order`, last-writer-wins by
+//           (ov, ow) like play, so concurrent drags settle on one answer; and
+//           its title, artist and art, which only grow (the larger triple
+//           wins), so a song added without a title takes the first one found.
 //   gone  – ids removed from the queue (played or deleted)
 // Every change broadcasts the whole state and receivers merge it, so
 // duplicated, reordered or replayed frames are harmless. The page only ever
@@ -62,6 +66,10 @@ let endedReason = '';
 let clock = { offset: 0, rtt: Infinity, samples: [] };
 let pingTimer = null;
 let port = null;
+// Songs queued without a title (added from a surface whose row could not be
+// read, or by an older version): this person's page asks YTM, once per item
+// (the same song can be queued again, untitled, after the first was named).
+const metaAsked = new Set();
 
 function emptyState() {
   return { play: null, items: {}, gone: {}, names: {}, nameAt: {}, lyricsShift: null };
@@ -124,12 +132,52 @@ function merge(incoming) {
   if (incoming.lyricsShift && validShift(incoming.lyricsShift) && newer(incoming.lyricsShift, state.lyricsShift)) {
     state.lyricsShift = { ...incoming.lyricsShift, value: clampShift(incoming.lyricsShift.value) };
   }
-  for (const [id, item] of Object.entries(incoming.items || {})) state.items[id] ||= item;
+  for (const [id, item] of Object.entries(incoming.items || {})) {
+    if (validItem(id, item)) state.items[id] = mergeItem(Object.hasOwn(state.items, id) ? state.items[id] : null, item);
+  }
   Object.assign(state.gone, incoming.gone);
   mergeNames(incoming);
   for (const id of Object.keys(state.gone)) delete state.items[id];
   lamport = Math.max(lamport, state.play?.v || 0, state.lyricsShift?.v || 0);
+  for (const item of Object.values(state.items)) lamport = Math.max(lamport, orderStamp(item).v);
   return { playChanged: state.play !== beforePlay, shiftChanged: state.lyricsShift !== beforeShift };
+}
+
+const clip = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+const orderStamp = item => ({ v: Number(item.ov) || 0, by: typeof item.ow === 'string' ? item.ow : '' });
+const metaOf = item => [item.title || '', item.artist || '', item.art || ''];
+const metaAbove = (a, b) => {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return false;
+};
+
+// An item from a peer must name itself by its key and carry a real place and
+// version; anything else is ignored the same way by every peer, so a broken
+// or hostile peer cannot split the Jam (one peer keeping a bad value another
+// rejects), freeze the version counter with a huge stamp, or reach a
+// prototype through a key like "__proto__".
+const VERSION_MAX = 2 ** 40;
+const text = value => value === undefined || typeof value === 'string';
+function validItem(id, item) {
+  return Boolean(
+    item && typeof item === 'object' && item.id === id && id !== '__proto__'
+    && typeof item.videoId === 'string' && item.videoId && Number.isFinite(item.order)
+    && (item.ov === undefined || (Number.isSafeInteger(item.ov) && item.ov >= 0 && item.ov < VERSION_MAX))
+    && text(item.ow) && text(item.title) && text(item.artist) && text(item.art)
+  );
+}
+
+function mergeItem(have, incoming) {
+  if (!have) return incoming;
+  let out = have;
+  if (newer(orderStamp(incoming), orderStamp(have))) {
+    out = { ...out, order: incoming.order, ov: incoming.ov, ow: incoming.ow };
+  }
+  if (metaAbove(metaOf(incoming), metaOf(out))) {
+    const [title, artist, art] = metaOf(incoming);
+    out = { ...out, title, artist, art };
+  }
+  return out;
 }
 
 const finite = value => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
@@ -188,6 +236,11 @@ function playNow(song, extra = {}) {
   });
 }
 
+function place(item, order) {
+  lamport += 1;
+  state.items[item.id] = { ...state.items[item.id], order, ov: lamport, ow: writer };
+}
+
 function popHead() {
   const head = queue()[0];
   if (!head) return false;
@@ -230,9 +283,23 @@ function handleIntent(intent) {
       if (intent.auto && session.role !== 'host') break;
       playNow(intent.song);
       break;
-    case 'meta':
-      if (play?.videoId === intent.song.videoId && !play.title && intent.song.title) setPlay(intent.song);
+    case 'meta': {
+      // The title of a song YTM knew only by id: Now playing, and queued
+      // copies missing their title or artist. Only missing fields are filled.
+      const song = intent.song || {};
+      if (typeof song.videoId !== 'string' || !song.title || typeof song.title !== 'string') break;
+      let filled = false;
+      for (const item of Object.values(state.items)) {
+        if (item.videoId !== song.videoId || (item.title && item.artist)) continue;
+        const named = { ...item, title: item.title || clip(song.title, 300), artist: item.artist || clip(song.artist, 300) };
+        if (!metaAbove(metaOf(named), metaOf(item))) continue;
+        state.items[item.id] = mergeItem(item, named);
+        filled = true;
+      }
+      if (play?.videoId === song.videoId && !play.title) setPlay(song);
+      else if (filled) commit(false);
       break;
+    }
     case 'ended': {
       if (session.role !== 'host' || popHead()) break;
       // With autoplay off YTM has nothing next. Stop the Jam at the song's
@@ -262,10 +329,36 @@ function handleIntent(intent) {
       const live = queue();
       const order = intent.next ? (live[0]?.order ?? 1) - 1 : (live.at(-1)?.order ?? 0) + 1;
       const id = crypto.randomUUID();
-      const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
       const { videoId, title, artist, art } = intent.song || {};
       if (typeof videoId !== 'string' || !videoId) break;
-      state.items[id] = { id, videoId: text(videoId, 64), title: text(title, 300), artist: text(artist, 300), art: text(art, 1000), order, by: session.peer, byName: session.name };
+      state.items[id] = { id, videoId: clip(videoId, 64), title: clip(title, 300), artist: clip(artist, 300), art: clip(art, 1000), order, by: session.peer, byName: session.name };
+      commit(false);
+      break;
+    }
+    case 'move': {
+      // Drag and drop: put the item just before `before` (null: at the end).
+      // It takes an order between its new neighbours; when none is left
+      // between them (equal orders, or halved too often), the whole queue is
+      // renumbered in its new sequence.
+      const item = Object.hasOwn(state.items, intent.id) ? state.items[intent.id] : null;
+      const live = queue();
+      const rest = live.filter(other => other.id !== item?.id);
+      const at = intent.before == null ? rest.length : rest.findIndex(other => other.id === intent.before);
+      // Gone, or dropped on a song just removed: the panel showed the drop
+      // already, so it is told the queue as it is.
+      if (!item || at < 0 || live[at]?.id === item.id) {
+        pushQueue();
+        break;
+      }
+      const lo = rest[at - 1]?.order;
+      const hi = rest[at]?.order;
+      const order = lo === undefined ? (hi === undefined ? 0 : hi - 1) : hi === undefined ? lo + 1 : lo + (hi - lo) / 2;
+      if ((lo === undefined || order > lo) && (hi === undefined || order < hi)) {
+        place(item, order);
+      } else {
+        rest.splice(at, 0, item);
+        rest.forEach((other, i) => place(other, i));
+      }
       commit(false);
       break;
     }
@@ -720,6 +813,11 @@ function pushTarget() {
 }
 
 function pushQueue() {
+  for (const item of queue()) {
+    if ((item.title && item.artist) || metaAsked.has(item.id) || !port) continue;
+    metaAsked.add(item.id);
+    sendPage({ type: 'meta-request', videoId: item.videoId });
+  }
   const partnerPeers = peers.filter(p => p.peer !== session?.peer).map(p => ({ peer: p.peer, name: state.names[p.peer] || 'Guest' }));
   sendPage({
     type: 'jam',
@@ -745,6 +843,7 @@ chrome.runtime.onConnect.addListener(newPort => {
   if (newPort.name !== 'ytm-jam') return;
   if (port) sendPage({ type: 'target', play: null, role: null });
   port = newPort;
+  metaAsked.clear(); // a new tab: its page has not been asked anything
   // A tab can reconnect before a restarted worker has restored the Jam, and
   // its first messages may be presses it held while the worker was down.
   // Handle every message after restore, in order.

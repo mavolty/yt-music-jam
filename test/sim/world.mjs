@@ -3,7 +3,7 @@
 // relay on virtual time. Peers have their own clock skew and network.
 import vm from 'node:vm';
 import { join } from 'node:path';
-import { Sim, EXT, timers, makeDate, fakeCrypto, jsonClone, loadModule } from './core.mjs';
+import { Sim, EXT, timers, makeDate, fakeCrypto, jsonClone, loadModule, MACHINE_HOOK } from './core.mjs';
 import { createRelay, socketClass } from './relay.mjs';
 import { createTab, catalog } from './ytm.mjs';
 
@@ -62,8 +62,11 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
   const rand = sim.rand;
   const songs = catalog(rand, nSongs);
   const relayLatency = latency || (() => rand.int(10, 120));
-  const relay = await createRelay(sim, { latency: relayLatency });
-  const world = { sim, rand, songs, relay, peers: [] };
+  // Machine reports from every context: { kind, name, from, event, to, owner, at }.
+  const machineLog = [];
+  const machineHook = owner => event => machineLog.push({ ...event, owner, at: sim.now });
+  const relay = await createRelay(sim, { latency: relayLatency, machineHook: machineHook('relay') });
+  const world = { sim, rand, songs, relay, peers: [], machineLog };
 
   async function startWorker(peer) {
     const t = timers(sim, `bg-${peer.label}`);
@@ -122,6 +125,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     });
     context.self = context;
     context.globalThis = context;
+    context[MACHINE_HOOK] = machineHook(`bg-${peer.label}`);
     peer.worker = { chrome, timers: t, context };
     await loadModule(join(EXT, 'background.js'), context);
   }
@@ -179,7 +183,8 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     peer.tab?.dispose();
     const tab = createTab(sim, rand, songs, { ...peer.tabOpts, ...opts }, {
       skew: peer.skew,
-      log: line => peer.log.push(`${sim.now} ${line}`)
+      log: line => peer.log.push(`${sim.now} ${line}`),
+      machineHook: machineHook(`page-${peer.label}`)
     });
     peer.tab = tab;
     tab.onFromPage(event => {
@@ -262,7 +267,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     key(peer, key, opts) { touch(peer); return peer.tab.input.key(key, opts); },
     scrub(peer, value) { touch(peer); return peer.tab.input.scrub(value); },
     pick(peer, videoId) { touch(peer); return peer.tab.input.pick(videoId); },
-    queueMenu(peer, videoId, next) { touch(peer); return peer.tab.input.queueMenu(videoId, next); },
+    queueMenu(peer, videoId, next, how) { touch(peer); return peer.tab.input.queueMenu(videoId, next, how); },
     mediaKey(peer, action, details) { touch(peer); return peer.tab.input.mediaKey(action, details); },
     panelKey(peer, key, on) { touch(peer); return peer.tab.input.panelKey(key, on); },
     panelIntent(peer, intent) { touch(peer); post(peer, { type: 'intent', intent }); },

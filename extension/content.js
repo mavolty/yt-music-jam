@@ -1,6 +1,7 @@
 // Isolated world: relays between page.js (main world) and the background
 // session, and draws the Jam panel. Strings only cross the world boundary.
 
+const machine = globalThis.ytmJamMachine; // extension/machine.js, loaded first
 const TO_PAGE = 'ytm-jam:to-page';
 const FROM_PAGE = 'ytm-jam:from-page';
 
@@ -160,6 +161,15 @@ shadow.innerHTML = `
     color: var(--muted); cursor: pointer; font-size: 15px;
   }
   .acts button:hover { background: rgba(255,255,255,.08); color: var(--text); }
+  .queue li { position: relative; cursor: grab; touch-action: none; user-select: none; }
+  .queue li:focus-visible { outline: 2px solid var(--me); outline-offset: -2px; }
+  .queue li.dragging { cursor: grabbing; z-index: 1; background: var(--surface); box-shadow: 0 6px 18px rgba(0,0,0,.45); }
+  .queue li.drop-before::before, .queue.drop-end::after {
+    content: ''; position: absolute; left: 8px; right: 8px; height: 2px; border-radius: 1px; background: var(--me);
+  }
+  .queue li.drop-before::before { top: -1px; }
+  .queue { position: relative; }
+  .queue.drop-end::after { bottom: 8px; }
   .now { margin: 0 8px 4px; }
   .now li { border-left-color: transparent; background: rgba(201,182,255,.08); }
   .empty-note { padding: 6px 16px 18px; color: var(--muted); font-size: 13px; margin: 0; }
@@ -364,12 +374,15 @@ function onTabKey(event) {
 // retargeted to #ytm-jam-root, so stop it at window capture; default actions
 // (typing, Enter submitting, Space clicking a button) still happen. That also
 // stops the event before any listener inside the panel, so tab keys are
-// handled here.
+// and queue keys are handled here.
 for (const type of ['keydown', 'keypress', 'keyup']) {
   window.addEventListener(type, event => {
     if (!event.composedPath().includes(host)) return;
     event.stopImmediatePropagation();
-    if (type === 'keydown') onTabKey(event);
+    if (type === 'keydown') {
+      onTabKey(event);
+      onQueueKey(event);
+    }
   }, true);
 }
 
@@ -732,15 +745,7 @@ function render(next) {
 
   const np = jam.nowPlaying;
   $('.now').replaceChildren(...(np?.videoId ? [songRow(np, { who: null })] : []));
-  $('.queue').replaceChildren(...jam.queue.map(item => {
-    const mine = item.by === jam.me;
-    return songRow(item, {
-      who: item.byName || 'Guest', mine,
-      actions: el('span', { class: 'acts' },
-        el('button', { title: 'Play now', 'aria-label': `Play ${item.title} now`, onclick: () => intent({ kind: 'jump', id: item.id }) }, '▶'),
-        el('button', { title: 'Remove', 'aria-label': `Remove ${item.title}`, onclick: () => intent({ kind: 'remove', id: item.id }) }, '✕'))
-    });
-  }));
+  renderQueue();
   $('.empty-note').hidden = jam.queue.length > 0;
   // Sender names come with the Jam; redraw the chat only when they change.
   const names = JSON.stringify(jam.names || {});
@@ -752,6 +757,146 @@ function render(next) {
 
 function intent(value) {
   post({ type: 'intent', intent: value });
+}
+
+// ---------- queue: drag and drop ----------
+// A queued song can be dragged (mouse or touch) to a new place, or moved with
+// Alt+↑/↓ while focused. A drop is a `move` intent: put this item before that
+// one (null: last). The order everyone sees comes back from the session.
+//
+// One pointer at a time:
+//   idle --press--> pressed --far--> dragging --over--> dragging
+//   pressed --release|cancel--> idle (a click, or nothing)
+//   dragging --drop|cancel--> idle
+// While a row is pressed or dragged the queue is not redrawn under it.
+
+const DRAG_START_PX = 4;
+const dragging = machine('queue-drag', 'idle', {
+  idle: { press: 'pressed' },
+  pressed: { far: 'dragging', release: 'idle', cancel: 'idle' },
+  dragging: { over: 'dragging', drop: 'idle', cancel: 'idle' }
+});
+let queueDrawn = ''; // what the rows show now; the Jam is pushed often, the queue changes rarely
+
+// Rows are redrawn only when the queue changes. Focus stays where it was: on
+// the same row, or the same button of it (Alt+↑/↓ moves the focused row).
+function renderQueue() {
+  if (!dragging.is('idle')) return; // the drop redraws
+  const list = $('.queue');
+  const drawn = JSON.stringify([jam.me, jam.queue.map(i => [i.id, i.title, i.artist, i.art, i.by, i.byName])]);
+  if (drawn === queueDrawn) return;
+  queueDrawn = drawn;
+  const focused = shadow.activeElement;
+  const focusRow = focused?.closest?.('.queue li');
+  const focusButton = focusRow ? [...focusRow.querySelectorAll('button')].indexOf(focused) : -1;
+  list.classList.remove('drop-end');
+  list.replaceChildren(...jam.queue.map(item => {
+    const mine = item.by === jam.me;
+    const title = item.title || 'Unknown song';
+    const li = songRow(item, {
+      who: item.byName || 'Guest', mine,
+      actions: el('span', { class: 'acts' },
+        el('button', { title: 'Play now', 'aria-label': `Play ${title} now`, onclick: () => intent({ kind: 'jump', id: item.id }) }, '▶'),
+        el('button', { title: 'Remove', 'aria-label': `Remove ${title}`, onclick: () => intent({ kind: 'remove', id: item.id }) }, '✕'))
+    });
+    li.dataset.id = item.id;
+    li.tabIndex = 0;
+    li.setAttribute('aria-label', `${title}. Drag, or Alt+Up and Alt+Down, to move it.`);
+    li.addEventListener('pointerdown', event => startDrag(event, li));
+    li.addEventListener('pointermove', moveDrag);
+    li.addEventListener('pointerup', event => endDrag(event, false));
+    li.addEventListener('pointercancel', event => endDrag(event, true));
+    li.addEventListener('lostpointercapture', event => endDrag(event, true));
+    return li;
+  }));
+  if (focusRow) {
+    const row = list.querySelector(`li[data-id="${CSS.escape(focusRow.dataset.id)}"]`);
+    (focusButton >= 0 ? row?.querySelectorAll('button')[focusButton] : row)?.focus();
+  }
+}
+
+const canMove = () => jam && jam.status !== 'ended';
+
+function startDrag(event, li) {
+  if (!dragging.is('idle') || !event.isPrimary || event.button !== 0 || event.target.closest('button') || !canMove()) return;
+  try {
+    li.setPointerCapture(event.pointerId);
+  } catch {
+    return; // the pointer is already gone
+  }
+  dragging.go('press', { id: li.dataset.id, li, pointerId: event.pointerId, startY: event.clientY });
+}
+
+function moveDrag(event) {
+  const d = dragging.data;
+  if (dragging.is('idle') || event.pointerId !== d.pointerId) return;
+  const dy = event.clientY - d.startY;
+  if (dragging.is('pressed')) {
+    if (Math.abs(dy) < DRAG_START_PX) return;
+    dragging.go('far', { ...d, before: undefined });
+    d.li.classList.add('dragging');
+  }
+  event.preventDefault();
+  d.li.style.transform = `translateY(${dy}px)`;
+  // It lands before the first other row whose middle is below the pointer.
+  const others = [...$('.queue').children].filter(row => row !== d.li);
+  const before = others.find(row => {
+    const box = row.getBoundingClientRect();
+    return event.clientY < box.top + box.height / 2;
+  }) || null;
+  dragging.go('over', { ...dragging.data, before });
+  for (const row of others) row.classList.toggle('drop-before', row === before);
+  $('.queue').classList.toggle('drop-end', before === null);
+}
+
+function endDrag(event, cancelled) {
+  const d = dragging.data;
+  if (dragging.is('idle') || event.pointerId !== d.pointerId) return;
+  const wasDragging = dragging.is('dragging');
+  dragging.go(cancelled ? 'cancel' : wasDragging ? 'drop' : 'release');
+  try {
+    if (d.li.hasPointerCapture(event.pointerId)) d.li.releasePointerCapture(event.pointerId);
+  } catch {}
+  if (wasDragging && !cancelled && d.before !== undefined && canMove()) {
+    const beforeId = d.before ? d.before.dataset.id : null;
+    intent({ kind: 'move', id: d.id, before: beforeId });
+    showMoved(d.id, beforeId); // until the session's answer redraws it
+  }
+  if (wasDragging) queueDrawn = ''; // the dragged row and the drop marker are drawn over
+  if (jam) renderQueue(); // and any change that waited for the press
+}
+
+// Shows a drop at once. A drop on a song that has just left the queue is not
+// shown; the session answers it with the queue as it is.
+function showMoved(id, beforeId) {
+  const queue = jam?.queue;
+  const from = queue?.findIndex(item => item.id === id) ?? -1;
+  const to = beforeId == null ? 0 : queue?.findIndex(other => other.id === beforeId) ?? -1;
+  if (from < 0 || to < 0) return;
+  const [item] = queue.splice(from, 1);
+  queue.splice(beforeId == null ? queue.length : queue.findIndex(other => other.id === beforeId), 0, item);
+}
+
+// Alt+↑/↓ on a focused queue row (called from the panel's key guard, which
+// stops every key inside the panel before listeners in it).
+function onQueueKey(event) {
+  if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+  const li = event.composedPath().find(node => node instanceof HTMLElement && node.parentElement?.classList.contains('queue'));
+  if (!li) return;
+  event.preventDefault();
+  if (dragging.is('idle') && canMove()) keyMove(event, li);
+}
+
+function keyMove(event, li) {
+  const rows = [...$('.queue').children];
+  const i = rows.indexOf(li);
+  const to = event.key === 'ArrowUp' ? i - 1 : i + 1;
+  if (to < 0 || to >= rows.length) return;
+  const before = event.key === 'ArrowUp' ? rows[to] : rows[to + 1] || null;
+  const beforeId = before ? before.dataset.id : null;
+  intent({ kind: 'move', id: li.dataset.id, before: beforeId });
+  showMoved(li.dataset.id, beforeId);
+  renderQueue();
 }
 
 function toast(text, duration = 2600) {

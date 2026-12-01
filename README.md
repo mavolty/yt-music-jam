@@ -5,7 +5,8 @@ Listen to YouTube Music together, in sync, like Spotify Jam. Up to 8 people use 
 - One person starts a Jam and shares a 6 character code. The others type it in.
 - Everyone controls everything: play, pause, seek, next, previous, picking a song. This works on both of YouTube Music's player bars (the classic one and the newer miniplayer).
 - Previous within the first 3 s of a song goes back to the song the Jam played before; later it restarts the song.
-- "Add to queue" and "Play next" put songs in a shared Jam queue, showing who added them.
+- "Add to queue" and "Play next" put songs in a shared Jam queue, showing who added them. It works from the ⋮ button or a right-click, on any list, shelf or the player page's Up next.
+- Drag a queued song to reorder the queue for everyone, or focus it and press Alt+↑ / Alt+↓. Everyone in the Jam needs this version: an older one keeps its own order and ignores drags.
 - When the queue is empty, the host's autoplay picks the next song. If the host's autoplay is off, the Jam stops at the start of the song, and anyone's Play starts it again for everyone.
 - The Jam panel has a Chat tab and a Lyrics tab with lyrics highlighted line by line as the song plays.
 - When the host ends the Jam or is gone for 30 s, the Jam ends for everyone.
@@ -25,7 +26,7 @@ music.youtube.com tab                         Cloudflare
 ```
 
 - **No echo loops.** User intent is read only from input: player bar buttons, keyboard shortcuts, media keys, the progress bar, YTM's song navigator and the queue menus. A change applied from your partner never produces an intent, so it can't bounce back.
-- **Shared state merges without a leader.** Playback is last-writer-wins on `(version, peer)`, and carries the last 20 songs played before it, so Previous and Now playing can never disagree. Queue items are add-only with removals kept as tombstones. Every change sends the whole state, so late or duplicate messages are harmless. This is what fixes "next goes back".
+- **Shared state merges without a leader.** Playback is last-writer-wins on `(version, peer)`, and carries the last 20 songs played before it, so Previous and Now playing can never disagree. Queue items are keyed by id with removals kept as tombstones; each item's place is its own last-writer-wins register, so two people dragging at once settle on one order, and a title found later (by asking YouTube Music when a menu gave none) only ever fills in. Every change sends the whole state, so late or duplicate messages are harmless. This is what fixes "next goes back".
 - **Chat** messages travel as their own encrypted frames, not inside the state. Each browser keeps the newest 200 and resends them when someone joins or reconnects.
 - **Lyrics** come from [LRCLIB](https://lrclib.net) and YouTube Music itself, in this order: LRCLIB synced lyrics of the same length, YouTube Music's timed lyrics, LRCLIB synced lyrics of another version (marked "Timing approximate", with −/+ buttons that shift it for the whole Jam), YouTube Music's plain lyrics, LRCLIB plain lyrics. The highlight reads your player's position every frame, so it follows pause, seek and sync corrections. Each browser sends the song's title, artist and length to lrclib.net; nothing else leaves the Jam.
 - **Sync.** Both browsers measure their offset to the relay clock. Every playback change carries the server time it takes effect, and starts wait for that moment. Small drift is corrected by nudging playback speed up to ±5%, with pitch preserved. Gaps over 200 ms trigger a seek, and the extension learns how far ahead to seek on your machine.

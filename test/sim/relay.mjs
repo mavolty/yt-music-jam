@@ -3,11 +3,11 @@
 // ends see a close soon) and silent drops (half-open TCP: frames vanish and
 // each end notices only after its own timeout, possibly never).
 import vm from 'node:vm';
-import { RELAY_FILE, loadModule, makeDate } from './core.mjs';
+import { RELAY_FILE, loadModule, makeDate, MACHINE_HOOK } from './core.mjs';
 
 export const MAX_FRAME = 64 * 1024;
 
-export async function createRelay(sim, { latency = () => 30 } = {}) {
+export async function createRelay(sim, { latency = () => 30, machineHook } = {}) {
   const byServer = new WeakMap();
   const context = vm.createContext({
     Date: makeDate(() => sim.now),
@@ -24,6 +24,7 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
       return { 0: conn.client, 1: conn.server };
     }
   });
+  context[MACHINE_HOOK] = machineHook;
   const { Room } = (await loadModule(RELAY_FILE, context)).namespace;
   const rooms = new Map();
   const log = { frames: 0, dropped: [], refused: [] };

@@ -419,30 +419,90 @@
   })();
 
   // "Add to queue" / "Play next" feed the Jam queue instead of YTM's own.
+  // A song menu opened with its ⋮ button is anchored to that button, inside
+  // the song's row. One opened with a right-click is anchored to a floating
+  // point instead, so the row is remembered at the right-click.
+  const ROW = 'ytmusic-responsive-list-item-renderer, ytmusic-two-row-item-renderer, ytmusic-player-queue-item';
+  let menuRow = null;
+  addEventListener('contextmenu', event => {
+    if (event.isTrusted) menuRow = findInPath(event, ROW) || null;
+  }, true);
+
   addEventListener('click', event => {
     if (!active() || !event.isTrusted) return;
     const item = event.composedPath().find(node => node instanceof Element && node.tagName === 'YTMUSIC-MENU-SERVICE-ITEM-RENDERER');
     const endpoint = item?.data?.serviceEndpoint?.queueAddEndpoint;
     if (!endpoint) return;
     block(event);
-    const dropdown = document.querySelector('ytmusic-popup-container tp-yt-iron-dropdown');
-    const row = dropdown?.positionTarget?.closest?.('ytmusic-responsive-list-item-renderer, ytmusic-two-row-item-renderer, ytmusic-player-queue-item');
+    const dropdown = findInPath(event, 'tp-yt-iron-dropdown') || document.querySelector('ytmusic-popup-container tp-yt-iron-dropdown');
+    const anchored = dropdown?.positionTarget?.closest?.(ROW);
     dropdown?.close?.();
     const videoId = endpoint.queueTarget?.videoId;
     if (!videoId) return toast('Only single songs can go in the Jam queue for now.');
+    const row = [anchored, menuRow].find(candidate => rowHolds(candidate, videoId));
+    menuRow = null;
     const next = endpoint.queueInsertPosition === 'INSERT_AFTER_CURRENT_VIDEO';
-    intent({ kind: 'enqueue', next, song: rowMeta(row, videoId) });
+    const song = rowMeta(row, videoId);
+    intent({ kind: 'enqueue', next, song }); // untitled: the session asks for it (meta-request)
     toast(next ? 'Playing next in your Jam' : 'Added to your Jam queue');
   }, true);
 
+  function rowHolds(row, videoId) {
+    let found = false;
+    if (row?.data) walk(row.data, node => (found = node.videoId === videoId) || undefined);
+    return found;
+  }
+
+  const runsText = text => (Array.isArray(text?.runs) ? text.runs.map(r => r.text || '').join('') : text?.simpleText || '').trim();
+  // The artist is the run linking to an artist or channel page. A line of
+  // several runs without one ("Song • Someone • Album", in the page's
+  // language) cannot be read safely; the artist is then left for the
+  // session's lookup to fill. A single run (Up next's byline) is the artist.
+  const ARTIST_PAGES = ['MUSIC_PAGE_TYPE_ARTIST', 'MUSIC_PAGE_TYPE_USER_CHANNEL'];
+  const artistRun = text => {
+    const runs = Array.isArray(text?.runs) ? text.runs : [];
+    const linked = runs.find(r => ARTIST_PAGES.includes(r.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType));
+    return (linked || (runs.length === 1 ? runs[0] : null))?.text?.trim() || '';
+  };
+
+  // Rows come in three shapes: search and list rows (flexColumns), shelf
+  // cards (title, subtitle) and the player page's Up next (title, byline).
   function rowMeta(row, videoId) {
-    const runs = column => row?.data?.flexColumns?.[column]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
-    const text = selector => row?.querySelector(selector)?.textContent?.trim() || '';
-    const title = runs(0).map(r => r.text).join('') || text('.title') || text('.song-title');
-    const artist = (runs(1)[0]?.text || text('.secondary-flex-columns yt-formatted-string') || text('.byline')).split('•')[0].trim();
-    const thumbs = row?.data?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+    const data = row?.data || {};
+    const column = i => data.flexColumns?.[i]?.musicResponsiveListItemFlexColumnRenderer?.text;
+    const text = selector => row?.querySelector?.(selector)?.textContent?.trim() || '';
+    const title = runsText(column(0)) || runsText(data.title) || text('.title') || text('.song-title');
+    const artist = artistRun(column(1)) || artistRun(data.shortBylineText) || artistRun(data.longBylineText) || artistRun(data.subtitle);
+    const thumbs = data.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || data.thumbnail?.thumbnails
+      || data.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails;
     const art = thumbs?.at(-1)?.url || `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
-    return { videoId, title, artist, art };
+    return { videoId, title, artist: artist.replace(/ - Topic$/, ''), art };
+  }
+
+  // Title and artist of any song, from YouTube Music's own API, for the
+  // session's meta-request. Sent as `meta`; the session fills every queued
+  // copy of the song that lacks them.
+  const META_RETRY = [0, 1000, 3000, 8000, 20000, 60000, 120000]; // ms before each attempt
+  const metaInFlight = new Set();
+  const metaAgain = new Set(); // asked again while a lookup ran: retry from the start if it fails
+  async function fillMeta(videoId) {
+    if (metaInFlight.has(videoId)) return void metaAgain.add(videoId);
+    metaInFlight.add(videoId);
+    let named = false;
+    try {
+      for (const wait of META_RETRY) {
+        if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+        const context = window.ytcfg?.get?.('INNERTUBE_CONTEXT');
+        const info = parseNextResponse(context ? await ytmPost('/youtubei/v1/next?prettyPrint=false', { context, videoId }) : null, videoId);
+        if (info.title) {
+          named = true;
+          return intent({ kind: 'meta', song: { videoId, title: info.title, artist: info.artist.replace(/ - Topic$/, '') } });
+        }
+      }
+    } finally {
+      metaInFlight.delete(videoId);
+      if (metaAgain.delete(videoId) && !named) fillMeta(videoId);
+    }
   }
 
   // ---------- YTM lyrics ----------
@@ -467,9 +527,11 @@
 
   function walk(root, visitor) {
     const stack = [root];
+    const seen = new WeakSet(); // page objects (a row's data) may hold cycles
     while (stack.length) {
       const node = stack.pop();
-      if (!node || typeof node !== 'object') continue;
+      if (!node || typeof node !== 'object' || seen.has(node)) continue;
+      seen.add(node);
       if (visitor(node) === true) return;
       if (Array.isArray(node)) {
         for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
@@ -651,6 +713,8 @@
       if (id && !adShowing()) intent({ kind: 'seed', song: songMeta(id), playing: v ? !v.paused : false, pos: v?.currentTime || 0 });
     } else if (message.type === 'lyrics-ytm' && message.videoId) {
       fetchYtmLyrics(message.videoId);
+    } else if (message.type === 'meta-request' && typeof message.videoId === 'string') {
+      fillMeta(message.videoId);
     }
   });
 
