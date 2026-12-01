@@ -52,6 +52,9 @@ const M = [
   { name: 'B49 Play at the end only counts the expected position', file: 'page.js', from: "    if (target.playing && dur && (expectedPos() > dur - END_HOLD || endedFor === writeKey(target)) && (!v || v.paused)) {", to: "    if (target.playing && dur && expectedPos() > dur - END_HOLD && (!v || v.paused)) {", test: 'B49', files: ['sim-worker'] },
   { name: 'B50 the lyrics answer is only served from the cache', file: 'background.js', from: "  const answer = cached || (lyrics.is('ready') && lyrics.data.videoId === videoId ? lyrics.data.result : null);", to: '  const answer = cached;', test: 'B50', files: ['sim-worker'] },
   { name: 'B51 the dead tab\'s YTM question is not flushed', file: 'background.js', from: "    port = null;\n    flushYtmWaiters(); // the tab that could answer is gone", to: '    port = null;', test: 'B51', files: ['sim-worker'] },
+  { name: 'B54 an ended Jam leaves the panel', file: 'background.js', from: "  const shown = session || (conn.is('ended') ? conn.data : null);", to: '  const shown = session;', test: 'B54', files: ['sim-worker'] },
+  { name: 'B55 a retry reads as connecting', file: 'background.js', from: "  if (conn.is('connecting')) return conn.data.attempt > 0 ? 'reconnecting' : 'connecting';", to: "  if (conn.is('connecting')) return 'connecting';", test: 'B55', files: ['sim-worker'] },
+  { name: 'B56 a live socket keeps no retry count', file: 'background.js', from: "    conn.go('open', { session: conn.data.session, gen, attempt: 0 });", to: "    conn.go('open', { session: conn.data.session, gen });", test: 'B56', files: ['sim-worker'] },
   { name: 'B52 concurrent update checks do not join', file: 'background.js', from: "  if (updateCheck.is('checking')) return updateJob; // join the check in flight", to: '', test: 'B52', files: ['sim-worker'] }
 ];
 

@@ -222,3 +222,68 @@ test('B53 concurrent checks agree on one stored answer', async () => {
     assert.deepEqual(j.errors(), []);
   }), { numRuns: RUNS });
 });
+
+// Found in review of the session machine: once the relay ended the Jam the
+// worker sent the panel no Jam at all, so the card vanished instead of
+// saying "Jam ended · Playback is yours again" until the person pressed
+// Done, as it did before.
+test('B54 a Jam the host ended stays on every guest panel as ended', async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1e9 }), fc.integer({ min: 2, max: 4 }), async (seed, n) => {
+    const j = await jam({ seed, peers: n });
+    await j.world.leave(j.host);
+    await j.world.run(2000);
+    for (const q of j.guests) {
+      assert.equal(q.panel.jam?.status, 'ended', `${q.label}'s panel shows the ended Jam`);
+      assert.equal(q.panel.jam?.code, j.code, `${q.label}'s panel still names the Jam`);
+    }
+    j.world.popup(j.guests[0], { type: 'dismiss' });
+    await j.world.run(500);
+    assert.equal(j.guests[0].panel.jam, null, 'Done clears it');
+    assert.deepEqual(j.errors(), []);
+  }), { numRuns: RUNS });
+});
+
+// The same review: while the connection heals, the popup and the panel say
+// "Reconnecting…" from the drop until the Jam is live again; a retry under
+// way is no new "connecting" Jam.
+test('B55 a dropped connection reads as reconnecting until it is live again', async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1e9 }), fc.integer({ min: 50, max: 3000 }), async (seed, notice) => {
+    const j = await jam({ seed, peers: 2 });
+    const g = j.guests[0];
+    // The relay is out of reach for a while, so retries dial and fail.
+    j.world.relay.unreachable = true;
+    j.world.sim.after(notice + 3000, () => { j.world.relay.unreachable = false; }, 'test');
+    j.world.dropNetwork(g, 'clean', notice);
+    const seen = [];
+    for (let t = 0; t < 600; t++) {
+      await j.world.run(20);
+      const { status } = await j.world.status(g);
+      if (seen.at(-1) !== status) seen.push(status);
+      if (status === 'live' && seen.includes('reconnecting')) break;
+    }
+    assert.deepEqual(seen.filter(s => s !== 'live'), ['reconnecting'], `statuses ${seen.join(' -> ')}`);
+    assert.equal(seen.at(-1), 'live', 'it heals');
+  }), { numRuns: RUNS });
+});
+
+// Found with B55: a socket that had been live kept no retry count, so the
+// next reconnect delay was RECONNECT_MS[NaN], no delay at all, and with the
+// relay unreachable the worker dialled it in a hot loop.
+test('B56 while the relay cannot be reached, reconnects back off, then heal', async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 1e9 }), fc.integer({ min: 8000, max: 20000 }), async (seed, outage) => {
+    const j = await jam({ seed, peers: 2 });
+    const g = j.guests[0];
+    const relay = j.world.relay;
+    relay.unreachable = true;
+    const before = relay.attempts;
+    j.world.dropNetwork(g, 'clean', 50);
+    await j.world.run(outage);
+    // Backoff 0.25, 0.5, 1, 2, then every 4 s: about outage / 4 s + 4 tries.
+    const tries = relay.attempts - before;
+    assert.ok(tries <= Math.ceil(outage / 4000) + 5, `${tries} tries in ${outage} ms`);
+    relay.unreachable = false;
+    await j.world.run(6000);
+    assert.equal((await j.world.status(g)).status, 'live', 'it reconnects once the relay is back');
+    assert.deepEqual(j.errors(), []);
+  }), { numRuns: RUNS });
+});

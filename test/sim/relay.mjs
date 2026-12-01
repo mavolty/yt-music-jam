@@ -216,6 +216,13 @@ export function socketClass(sim, relay, track) {
       this.onopen = this.onmessage = this.onclose = this.onerror = null;
       this.conn = null;
       track?.(this);
+      relay.attempts = (relay.attempts || 0) + 1;
+      // The relay cannot be reached (it is down, or this network is): the
+      // browser fails the socket after a moment with 1006, never opening it.
+      if (relay.unreachable) {
+        sim.after(sim.rand.int(20, 200), () => this._deliver({ close: { code: 1006, reason: 'unreachable' } }, true), 'net');
+        return;
+      }
       relay.connect(url).then(conn => {
         this.conn = conn;
         if (this.readyState >= 2) return relay.up(conn, { close: { code: 1000, reason: 'closed early' } });

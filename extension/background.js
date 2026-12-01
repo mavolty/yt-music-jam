@@ -594,7 +594,7 @@ function connect(session, attempt) {
   socket.onopen = () => {
     if (gen !== wsGeneration || !conn.is('connecting')) return;
     lastHeard = Date.now();
-    conn.go('open', { session: conn.data.session, gen });
+    conn.go('open', { session: conn.data.session, gen, attempt: 0 }); // a live socket starts the backoff over
     clock.samples = [];
     burstPing();
     send({ t: 'hello' });
@@ -950,6 +950,8 @@ function pushTarget() {
 
 function pushQueue() {
   const session = mySession();
+  // An ended Jam stays on the panel ("Jam ended") until the person is done.
+  const shown = session || (conn.is('ended') ? conn.data : null);
   for (const item of queue()) {
     if ((item.title && item.artist) || metaAsked.has(item.id) || !port) continue;
     metaAsked.add(item.id);
@@ -958,10 +960,10 @@ function pushQueue() {
   const partnerPeers = peers.filter(p => p.peer !== session?.peer).map(p => ({ peer: p.peer, name: state.names[p.peer] || 'Guest' }));
   sendPage({
     type: 'jam',
-    jam: session ? {
-      code: session.code, role: session.role, status: snapshot().status,
+    jam: shown ? {
+      code: shown.code, role: shown.role, status: snapshot().status,
       partners: partnerPeers.map(p => p.name), partnerPeers,
-      queue: queue(), nowPlaying: state.play, me: session.peer, myName: session.name,
+      queue: queue(), nowPlaying: state.play, me: shown.peer, myName: shown.name,
       names: { ...state.names }
     } : null
   });
@@ -1048,8 +1050,8 @@ function end(reason) {
   chat = new Map();
   clearLyrics();
   endOfSongReset();
-  const { code, role, name } = conn.data.session;
-  conn.go('died', { code, role, name, reason });
+  const { code, role, name, peer } = conn.data.session;
+  conn.go('died', { code, role, name, peer, reason });
   sendPage({ type: 'target', play: null, role: null });
   pushQueue();
   pushChat();
@@ -1107,11 +1109,18 @@ async function restore() {
   syncLyrics();
 }
 
+// What the popup and the panel call the machine's state. A retry, waiting or
+// already dialling, is reconnecting until the Jam is live again.
+function statusOf() {
+  if (conn.is('connecting')) return conn.data.attempt > 0 ? 'reconnecting' : 'connecting';
+  return { idle: 'idle', joining: 'connecting', live: 'live', backoff: 'reconnecting', ended: 'ended' }[conn.state];
+}
+
 function snapshot() {
   const session = mySession();
   const shown = conn.is('ended') ? conn.data : {};
   return {
-    status: conn.is('live') ? 'live' : conn.is('ended') ? 'ended' : conn.is('backoff') ? 'reconnecting' : conn.is('idle') ? 'idle' : 'connecting',
+    status: statusOf(),
     endedReason: conn.is('ended') ? conn.data.reason : '',
     code: session?.code || shown.code || null,
     role: session?.role || shown.role || null,

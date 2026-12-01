@@ -15,7 +15,7 @@ Three layers, each run against the real code:
 `test/sim` runs the unmodified `extension/background.js`, `extension/page.js` and `relay/worker.js` on virtual time. Every timer, socket frame and port message is an event on one queue; microtasks drain after each event. A 60 s Jam of 8 people runs in about 140 ms.
 
 - **Peers** (`world.mjs`): each has its own service worker context with fake `chrome` (storage that serializes as JSON, ports, popup messages), its own clock skew, and a tab running `page.js`. The bridge mirrors `content.js`. Workers can be stopped and restarted; tabs reloaded.
-- **Relay** (`relay.mjs`): the real `Room` class on a fake Durable Object. Links are FIFO with random latency. A clean drop closes both ends soon; a silent drop (half-open TCP) loses frames and each end notices only after its own timeout, possibly never. Frames over 64 KB are dropped, as the relay does.
+- **Relay** (`relay.mjs`): the real `Room` class on a fake Durable Object. Links are FIFO with random latency. A clean drop closes both ends soon; a silent drop (half-open TCP) loses frames and each end notices only after its own timeout, possibly never. Frames over 64 KB are dropped, as the relay does. The relay can be made unreachable: sockets then fail with 1006 without opening. The room's Durable Object has its real lifecycle: one alarm (setAlarm replaces it, deleteAlarm cancels it), storage that survives a rebuilt Room after a deploy or eviction, blockConcurrencyWhile holding events while it rehydrates, and close events delivered even when the server closed first.
 - **YouTube Music** (`ytm.mjs`): a player that behaves the way it was seen to behave live in this project. `getVideoData` switches before media loads; `video.duration` is NaN until then while `getDuration()` knows the length; some loads stay unstarted (state -1/5, no media) until `playVideo()`; `nextVideo()` with nothing next resets to an unstarted 0:00; the "ended" state lingers; reaching the end on its own triggers YTM's autonav when autoplay is on; Chrome blocks play on a tab until a click; buffering stalls; setting `currentTime` to a non-number throws. Both player bars, keyboard shortcuts, media keys, the progress bar, song clicks and the song menu are modelled as trusted input; the song menu opens five ways (a list row's ⋮, which anchors the menu inside the row; a right-click, which anchors it to a floating point; the player page's Up next; a Home shelf card; a right-click on no known row), and YTM's own `/youtubei/v1/next` answers a song's title, failing at a set rate; a click page.js does not capture runs YTM's own action. Hidden tabs clamp timers to 1 s unless audible.
 
 The model is not YouTube Music. Behaviour the live site shows that the model does not (ads, real buffering patterns) is covered only by the live layer.
@@ -73,6 +73,20 @@ Every bug fixed in this project, and every one this work found, has a property t
 | A title lookup that failed was never retried; the same song queued twice untitled was looked up once (found by the explorer) | this work | B32b, B32 |
 | Drag and drop: drops land where dropped for everyone, also after a gap runs out of numbers; concurrent drags agree; a removal beats a drag | new feature | B33, B34, B35 |
 | Queue items from a peer merged unchecked: a non-number place split the Jam, a huge version froze every later change (found in review) | this work | B36 |
+| A guest joining while the host was away re-armed the 12 h TTL over the 30 s host grace, so a Jam whose host left stayed open for 12 h (found in the state machine audit) | this work | B40 (`sim-relay`) |
+| An ended room kept its alarm armed, and a host socket closing after the end re-armed one | this work | B41 |
+| A room stored by the previous relay release must load with its host grace intact after a deploy | this work | B42 |
+| The room's single alarm could drift from what its state implies | this work | B43 |
+| The room kept keys its state did not need (a host-away mark outliving the room) | this work | B44 |
+| "Done" on a live Jam left the socket, heartbeat and stored copy: partners kept a ghost host, and a worker restart resurrected the Jam | this work | B45 (`sim-worker`) |
+| Starting or joining another Jam did not announce the end to the old room; its partners waited out the 30 s host grace | this work | B46 |
+| A popup opened right after a worker restart was answered before the Jam was restored | this work | B47 |
+| A song queued during the 4 s wait for YTM's autoplay was ignored and the Jam stopped with the queue full | this work | B48 |
+| After a natural end (expected position trailing the media), YTM's reset player was kicked and replayed the old song, and Play sent Pause; this was the B22 flake | this work | B49 |
+| Shifting rate-limited lyrics that could not be cached showed "loading" forever | this work | B50 |
+| A tab reloading mid-fetch waited 15 s on the dead tab's lyrics answer | this work | B51 |
+| Concurrent update checks doubled GitHub calls and could overwrite a fresh answer with a failure | this work | B52, B53 |
+| The session machine's first version: an ended Jam vanished from the panel; a retry read as a new "connecting" Jam; and a socket that had been live reconnected with no backoff, dialling an unreachable relay in a hot loop (found in review) | this work | B54, B55, B56 |
 | Chat history to late joiners, newest 200, invalid messages | chat review | B16 (`sim-chat-lyrics`) |
 | Lyrics "loading" forever, 429 cached, timeouts | lyrics review | B18 |
 | Indonesian tags, `(official) ft` emptied, LRC stamp overflow (found by fast-check) | lyrics review, this work | `lyrics.test.mjs` |
