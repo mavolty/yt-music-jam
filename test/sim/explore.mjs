@@ -8,7 +8,7 @@ import fc from 'fast-check';
 import { fork } from 'node:child_process';
 import { scenarioArb, runScenario } from './scenario.mjs';
 
-const BATCH = 150;
+const BATCH = 75; // each batch holds ~1 GB of uncollectable vm modules at its end
 const [N = 100, seed = 42, from, to] = process.argv.slice(2).map(Number);
 
 const rulesOf = r => new Set([
@@ -31,7 +31,8 @@ if (from !== undefined) {
   const results = [];
   const starts = [];
   for (let start = 0; start < N; start += BATCH) starts.push(start);
-  const PARALLEL = 5; // each batch holds ~2 GB of uncollectable vm modules at its end
+  // Machines here are shared: two workers by default, EXPLORE_WORKERS for more.
+  const PARALLEL = Number(process.env.EXPLORE_WORKERS) || 2;
   const runBatch = start => new Promise((resolve, reject) => {
       const child = fork(new URL(import.meta.url).pathname, [N, seed, start, Math.min(N, start + BATCH)].map(String), {
         execArgv: ['--experimental-vm-modules', '--no-warnings']
