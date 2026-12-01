@@ -16,6 +16,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { scenarioArb, runScenario } from '../sim/scenario.mjs';
+import { jam } from '../sim/jam.mjs';
 import { EXT, loadScript, MACHINE_HOOK } from '../sim/core.mjs';
 
 const RUNS = Number(process.env.MACHINE_RUNS || 60);
@@ -91,6 +92,162 @@ test('M1b the service worker machines are driven through their narrow windows', 
   }
   const illegal = r.violations.filter(v => v.rule === 'illegal-transition').map(v => v.detail);
   assert.deepEqual(illegal, []);
+});
+
+test('M1c the page follow and scrub machines are driven through their narrow windows', async () => {
+  const record = world => {
+    for (const rec of world.machineLog) {
+      if (rec.kind === 'define') defined.set(rec.name, rec);
+      if (rec.kind === 'move') {
+        if (!taken.has(rec.name)) taken.set(rec.name, new Set());
+        taken.get(rec.name).add(`${rec.from}|${rec.event}`);
+      }
+      assert.notEqual(rec.kind, 'refused', `illegal transition: ${JSON.stringify(rec)}`);
+    }
+  };
+  const stateOf = (world, owner, name) => {
+    for (let i = world.machineLog.length - 1; i >= 0; i--) {
+      const r = world.machineLog[i];
+      if (r.kind === 'move' && r.owner === owner && r.name === name) return r.to;
+    }
+    return 'idle';
+  };
+
+  // 1. scrub narrow windows + syncing --target/clear--> + seeking --clear--> + barrier --clear-->
+  {
+    const j = await jam({
+      seed: 11, peers: 2,
+      tabs: [{ stallRate: 0, navDelay: [20, 20], loadDelay: [20, 20] }, { stallRate: 0, navDelay: [20, 20], loadDelay: [20, 20], seekDelay: [400, 400] }]
+    });
+    const [host, guest] = j.peers;
+    // scrub: dragging --cancel-->, dragging --change-->, settling --down-->, settling --done-->
+    const n1 = j.world.scrubDown(guest, 5);
+    j.world.scrubCancel(guest, n1);
+    const n2 = j.world.scrubDown(guest, 10);
+    j.world.scrubChange(guest, n2, 10);
+    await j.world.run(500);
+    const n3 = j.world.scrubDown(guest, 12);
+    j.world.scrubUp(guest, n3);
+    await j.world.run(100);
+    const n4 = j.world.scrubDown(guest, 14);
+    j.world.scrubUp(guest, n4);
+    await j.world.run(500);
+    // syncing --target-->, syncing --clear-->, scrub dragging --clear-->
+    j.world.scrubDown(guest, 5);
+    j.world.panelIntent(host, { kind: 'pause' });
+    await j.world.run(300);
+    j.world.panelIntent(host, { kind: 'play' });
+    await j.world.run(300);
+    await j.world.leave(guest);
+    await j.world.run(200);
+    // scrub settling --clear-->
+    await j.world.join(guest, j.code);
+    await j.world.run(1500);
+    const n5 = j.world.scrubDown(guest, 10);
+    j.world.scrubUp(guest, n5);
+    await j.world.leave(guest);
+    await j.world.run(200);
+    // barrier --clear-->
+    await j.world.join(guest, j.code);
+    await j.world.run(1500);
+    j.world.pick(host, j.world.songs.songs[3].videoId);
+    await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'barrier', 2000);
+    await j.world.leave(guest);
+    await j.world.run(200);
+    // seeking --changed--> and seeking --clear-->
+    await j.world.join(guest, j.code);
+    await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'playing', 4000);
+    await j.world.run(3000);
+    guest.tab.context.document.querySelector('video').currentTime = 0;
+    assert.ok(await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'seeking', 1000), 'entered seeking');
+    guest.tab.api.pauseVideo(); // external pause mid-seek -> seeking --changed-->
+    await j.world.run(200);
+    assert.ok(await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'playing', 4000), 'resumed playing');
+    await j.world.run(2000);
+    guest.tab.context.document.querySelector('video').currentTime = 0;
+    assert.ok(await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'seeking', 1000), 'entered seeking again');
+    await j.world.leave(guest);
+    await j.world.run(200);
+    record(j.world);
+  }
+
+  // 2. loading --retry-->, loading --report-->, reporting --report-->, reporting --expired-->, reporting --clear-->
+  {
+    const j = await jam({
+      seed: 12, peers: 2,
+      tabs: [{ stallRate: 0, navDelay: [40, 40] }, { stallRate: 0, navDelay: [40, 40] }]
+    });
+    const [host, guest] = j.peers;
+    // loading --retry--> and loading --report-->
+    guest.tab.setOpt('navDelay', [8000, 8000]);
+    j.world.pick(host, j.world.songs.songs[4].videoId);
+    await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'loading', 1000);
+    await j.world.run(6200); // triggers loading --retry-->
+    await j.world.run(1600); // past 1500 ms settle guard
+    guest.tab.setOpt('navDelay', [40, 40]);
+    j.world.pick(guest, j.world.songs.songs[5].videoId);
+    await j.world.run(400); // triggers loading --report-->
+    // reporting --report--> and reporting --expired--> (while worker is down)
+    await j.world.restartWorker(guest, 3000, {
+      ms: 50,
+      fn: () => {
+        j.world.pick(guest, j.world.songs.songs[6].videoId);
+        j.world.sim.after(200, () => j.world.pick(guest, j.world.songs.songs[7].videoId), 'test');
+      }
+    });
+    await j.world.run(1000);
+    // reporting --clear-->: guest picks while worker is down, then leaves the
+    // moment the worker wakes (between the bridge's 50 ms reconnect polls), so
+    // hello pushes target:null while follow is still in reporting.
+    await j.world.restartWorker(guest, 360, {
+      ms: 50,
+      fn: () => {
+        j.world.pick(guest, j.world.songs.songs[8].videoId);
+        j.world.sim.after(315, () => j.world.popup(guest, { type: 'leave' }), 'test');
+      }
+    });
+    await j.world.run(1000);
+    record(j.world);
+  }
+
+  // 3. starting --changed-->, blocked --flow/hold/changed-->, holding --retry-->
+  {
+    const j = await jam({
+      seed: 13, peers: 3,
+      tabs: [
+        { stallRate: 0, autoplayOn: false },
+        { stallRate: 0, strictAutoplay: true, navDelay: [40, 40] },
+        { stallRate: 0, strictAutoplay: true, navDelay: [40, 40] }
+      ]
+    });
+    const [host, g1, g2] = j.peers;
+    // starting --changed-->: pick on g1 before the 4 s block fires
+    j.world.pick(host, j.world.songs.songs[2].videoId);
+    await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'starting', 2000);
+    j.world.pick(g1, j.world.songs.songs[3].videoId);
+    await j.world.run(1500);
+    // blocked --hold-->: let g2 stay blocked until the song reaches its end
+    await j.world.until(() => stateOf(j.world, 'page-C', 'follow') === 'blocked', 6000);
+    const dur = j.song(j.play(host).videoId).duration;
+    await j.world.run(dur * 1000 + 2000);
+    // blocked --changed-->: new song, g2 blocks again, then user picks on g2
+    j.world.pick(host, j.world.songs.songs[4].videoId);
+    await j.world.until(() => stateOf(j.world, 'page-C', 'follow') === 'blocked', 7000);
+    j.world.pick(g2, j.world.songs.songs[5].videoId);
+    await j.world.run(1000);
+    // blocked --flow-->: fresh blocked tab unblocks by clicking Play
+    j.world.reloadTab(g1, { strictAutoplay: true });
+    await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'blocked', 7000);
+    j.world.click(g1, 'play');
+    await j.world.until(() => stateOf(j.world, 'page-B', 'follow') === 'playing', 4000);
+    // holding --retry-->: host worker restarts right after reaching song end
+    const s5 = j.song(j.play(host).videoId);
+    j.world.scrub(host, s5.duration - 0.5);
+    await j.world.until(() => stateOf(j.world, 'page-A', 'follow') === 'holding', 3000);
+    await j.world.restartWorker(host, 200);
+    await j.world.run(7000);
+    record(j.world);
+  }
 });
 
 test('M2 every machine is well-formed: all states reachable, none a trap', () => {

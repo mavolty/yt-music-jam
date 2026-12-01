@@ -51,9 +51,11 @@ export function catalog(rand, n = 12) {
 export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log, machineHook }) {
   const o = {
     variant: 'classic', autoplayOn: true, strictAutoplay: false, cueChance: 0, stallRate: 0, apiFail: 0, apiFailFirst: 0,
-    hidden: false, navDelay: [40, 500], loadDelay: [80, 1500], seekDelay: [20, 250],
+    hidden: false, noVideo: false, navDelay: [40, 500], loadDelay: [80, 1500], seekDelay: [20, 250],
     ...opts
   };
+  let videoMounted = !o.noVideo; // a freshly opened page may not have mounted <video> yet
+  let mcTicks = 0; // MessageChannel spin ticks delivered on this tab
   const now = () => sim.now + skew;
   // Chrome clamps timers in hidden tabs to 1 s, except while the tab is
   // audible (playing, or played in the last few seconds).
@@ -313,7 +315,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
       }
     }
   });
-  const playerEl = el('HTMLElement', 'div', { id: 'movie_player', props: { ...api, classList: { contains: () => false }, querySelector: s => (s === 'video' ? videoEl : null) } });
+  const playerEl = el('HTMLElement', 'div', { id: 'movie_player', props: { ...api, classList: { contains: () => false }, querySelector: s => (s === 'video' && videoMounted ? videoEl : null) } });
 
   const rows = new Map(); // videoId -> row node for queue menus
   const apiCalls = new Map(); // videoId -> API calls so far
@@ -342,7 +344,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     dispatchEvent: event => { fire(listeners.document, event); return true; },
     querySelector(sel) {
       if (sel === '#movie_player') return playerEl;
-      if (sel === 'video') return videoEl;
+      if (sel === 'video') return videoMounted ? videoEl : null;
       if (sel === 'ytmusic-app') return app;
       if (sel === 'ytmusic-popup-container tp-yt-iron-dropdown') return dropdown;
       return null;
@@ -363,7 +365,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
       constructor() {
         const a = { onmessage: null };
         const b = {
-          postMessage: () => { if (!pageTimers.dead) sim.after(2, () => !pageTimers.dead && a.onmessage?.({ data: 0 }), 'page-mc'); }
+          postMessage: () => { if (!pageTimers.dead) sim.after(2, () => { if (!pageTimers.dead) { mcTicks++; a.onmessage?.({ data: 0 }); } }, 'page-mc'); }
         };
         this.port1 = a;
         this.port2 = b;
@@ -450,13 +452,26 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     },
     // Drag the progress bar to `seconds` (raw slider value may be '' or junk).
     scrub(value) {
+      const node = input.scrubDown(value);
+      input.scrubUp(node);
+      input.scrubChange(node);
+    },
+    scrubDown(value) {
       const node = input.progressNode();
       userEvent('pointerdown', [node]);
-      const s = Number(value);
-      if (Number.isFinite(s)) seekTo(s); // YTM seeks live while dragging
-      node.value = o.variant === 'miniplayer' ? String(value) : value;
-      userEvent('pointerup', [node]);
-      userEvent('change', [node]);
+      if (value !== undefined) {
+        const s = Number(value);
+        if (Number.isFinite(s)) seekTo(s); // YTM seeks live while dragging
+        node.value = o.variant === 'miniplayer' ? String(value) : value;
+      }
+      return node;
+    },
+    scrubUp(node) { userEvent('pointerup', [node || input.progressNode()]); },
+    scrubCancel(node) { userEvent('pointercancel', [node || input.progressNode()]); },
+    scrubChange(node, value) {
+      const n = node || input.progressNode();
+      if (value !== undefined) n.value = o.variant === 'miniplayer' ? String(value) : value;
+      userEvent('change', [n]);
     },
     // Click a song (search result, shelf, YTM's own Up next list).
     pick(videoId) {
@@ -528,6 +543,8 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     context, input, calls, opts: o, model: p, api,
     get activated() { return activated; },
     get activatedAt() { return activatedAt; },
+    get mcTicks() { return mcTicks; },
+    setVideoMounted(mounted) { videoMounted = Boolean(mounted); },
     current,
     setOpt(key, value) { o[key] = value; },
     // Open the page on a song (a reload lands unstarted, as seen live).

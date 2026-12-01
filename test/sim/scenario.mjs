@@ -17,6 +17,7 @@ const action = fc.oneof(
   { weight: 6, arbitrary: fc.record({ t: fc.constant('click'), p: fc.nat(7), name: fc.constantFrom('play', 'play', 'next', 'prev', 'back', 'forward') }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant('key'), p: fc.nat(7), key: fc.constantFrom(' ', 'j', 'k', 'l', 'N', 'P'), shift: fc.boolean() }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant('scrub'), p: fc.nat(7), frac: fc.oneof(fc.double({ min: 0, max: 1.05, noNaN: true }), fc.constant(''), fc.constant('abc')) }) },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant('scrubcancel'), p: fc.nat(7) }) },
   { weight: 4, arbitrary: fc.record({ t: fc.constant('pick'), p: fc.nat(7), song: fc.nat(11) }) },
   { weight: 4, arbitrary: fc.record({ t: fc.constant('queue'), p: fc.nat(7), song: fc.nat(11), next: fc.boolean(), how: fc.constantFrom('list', 'list', 'context', 'upnext', 'shelf', 'unlinked', 'bare') }) },
   { weight: 3, arbitrary: fc.record({ t: fc.constant('move'), p: fc.nat(7), i: fc.nat(9), before: fc.option(fc.nat(9)) }) },
@@ -87,6 +88,7 @@ export async function runScenario(spec, { settleMs = 25000, trace = false, hook,
       case 'click': leak(`click ${a.name} (${p.tab.opts.variant})`, world.click(p, a.name)); break;
       case 'key': leak(`key ${a.shift ? 'shift+' : ''}${a.key}`, world.key(p, a.key, { shiftKey: a.shift })); break;
       case 'scrub': world.scrub(p, typeof a.frac === 'number' ? (song ? a.frac * song.duration : a.frac * 100) : a.frac); break;
+      case 'scrubcancel': { const node = world.scrubDown(p, 5); world.scrubCancel(p, node); break; }
       case 'pick': world.pick(p, songs.songs[a.song % songs.songs.length].videoId); break;
       case 'queue': leak('queue menu', world.queueMenu(p, songs.songs[a.song % songs.songs.length].videoId, a.next, a.how)); break;
       case 'move': if (queue.length) world.panelIntent(p, { kind: 'move', id: queue[a.i % queue.length].id, before: a.before === null ? null : queue[a.before % queue.length].id }); break;

@@ -1073,6 +1073,7 @@ function leaveNow() {
   chat = new Map();
   clearLyrics();
   endOfSongReset();
+  pushTarget();
   pushQueue();
   pushChat();
   pushLyrics();
