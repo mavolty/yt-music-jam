@@ -4,12 +4,18 @@
 //   play  – last-writer-wins register ordered by (v, by). Its `trail` holds
 //           the songs played before this one, newest last, so the Jam
 //           history always wins or loses together with Now playing.
-//   items – queue entries keyed by id, ordered by (order, id)
+//   items – queue entries keyed by id, ordered by (order, id). Besides its
+//           fixed song, each holds two registers: `order`, last-writer-wins by
+//           (ov, ow) like play, so concurrent drags settle on one answer; and
+//           its title, artist and art, which only grow (the larger triple
+//           wins), so a song added without a title takes the first one found.
 //   gone  – ids removed from the queue (played or deleted)
 // Every change broadcasts the whole state and receivers merge it, so
 // duplicated, reordered or replayed frames are harmless. The page only ever
 // receives a target to converge to; it never echoes what it is told.
 
+import './machine.js';
+const machine = globalThis.ytmJamMachine;
 import { RELAY } from './config.js';
 import { cleanTitle, mainArtist, parseLrc, chooseLyrics } from './lyrics.js';
 import { checkForUpdate } from './updater.js';
@@ -37,7 +43,6 @@ const LRCLIB_TIMEOUT = 6000;
 const YTM_LYRICS_TIMEOUT = 15000;
 const LRCLIB_CLIENT = 'YT Music Jam (https://github.com/mavolty/yt-music-jam)';
 
-let session = null; // { code, role, peer, name, key, roomId }
 // Signs writes to the LWW registers. lamport only grows within one session
 // of one worker, and each of those gets a fresh writer, so (v, writer) never
 // names two different writes, even when a rejoin or a restarted worker counts
@@ -46,22 +51,88 @@ let session = null; // { code, role, peer, name, key, roomId }
 let writer = crypto.randomUUID();
 let state = emptyState();
 let chat = new Map(); // id -> { id, by, name, text, at }
+let lastChatAt = 0; // the stamp of this person's last message
 const lyricsCache = new Map(); // videoId -> LyricsResult
-const lyricsInFlight = new Map(); // videoId -> Promise
 const ytmWaiters = new Map(); // videoId -> Set<resolve>
-let titleWaiter = null; // { videoId, resolve, timer }
-let activeLyricsId = null;
 let lamport = 0;
 let ws = null;
 let wsGeneration = 0;
-let reconnectAttempt = 0;
 let lastHeard = 0; // Date.now() of the last frame from the relay
 let peers = [];
-let status = 'idle'; // idle | connecting | live | reconnecting | ended
-let endedReason = '';
 let clock = { offset: 0, rtt: Infinity, samples: [] };
 let pingTimer = null;
 let port = null;
+// Songs queued without a title (added from a surface whose row could not be
+// read, or by an older version): this person's page asks YTM, once per item
+// (the same song can be queued again, untitled, after the first was named).
+const metaAsked = new Set();
+
+// ---------- the worker's machines ----------
+
+// The Jam session and its relay socket. begin: the popup's start or join, or
+// the stored Jam coming back at boot - it always tears down whatever Jam is
+// live first, so it only ever leaves `idle`; ready/open/close: the socket;
+// retry: the reconnect timer; silent: the heartbeat noticing a half-open
+// socket; died: the relay ending the room; leave: the person going - the
+// popup's Leave and Done both land here, and so does starting another Jam
+// while this one is live. `ended` keeps only what the popup still shows; the
+// session itself is gone, so nothing can write, seal or persist a dead Jam.
+const CONN = {
+  idle: { begin: 'joining' },
+  joining: { ready: 'connecting', leave: 'idle' },
+  connecting: { open: 'live', close: 'backoff', leave: 'idle' },
+  live: { silent: 'connecting', close: 'backoff', died: 'ended', leave: 'idle' },
+  backoff: { retry: 'connecting', leave: 'idle' },
+  ended: { leave: 'idle' }
+};
+const conn = machine('conn', 'idle', CONN);
+
+// The session only exists while the socket side of the machine does.
+const mySession = () => (conn.is('connecting', 'live', 'backoff') ? conn.data.session : null);
+
+// The end of a song on the Host's player. ask: nothing queued, nobody has
+// been stepped yet - YTM is asked for its next and the worker waits
+// END_STOP_AFTER for the answer to become a new write. report: the page
+// repeating itself for the same write (a tab reloaded mid-wait): YTM was
+// already asked, asking again could skip a song. due: the wait is over and
+// nothing came - the Jam stops at the song's start (the stop is a write like
+// any other, so it arrives here as played). played: a new write - the next
+// song was adopted, or someone acted, and any of it is moot. reset: the Jam
+// is gone.
+const END_OF_SONG = {
+  idle: { ask: 'waiting', reset: 'idle' },
+  waiting: { report: 'waiting', due: 'idle', played: 'idle', reset: 'idle' }
+};
+const endOfSong = machine('end-of-song', 'idle', END_OF_SONG);
+const writeKey = play => (play ? `${play.v}|${play.by}` : null);
+
+// One song's lyrics. find: the tab may still be learning the title (3 s);
+// title: ask the tab what YTM knows; ytm/miss: its answer, or none - either
+// way LRCLIB is searched next; done: the answer, kept in the machine even
+// when it was too poor to cache, so a shift change re-pushes it instead of
+// dropping back to loading. find/recall/clear are legal in every state:
+// another write, a cached answer and the end of the Jam each redirect the
+// fetch from wherever it was.
+const LYRICS = {
+  idle: { find: 'finding', recall: 'ready', clear: 'idle' },
+  finding: { title: 'asking', find: 'finding', recall: 'ready', clear: 'idle' },
+  asking: { ytm: 'searching', miss: 'searching', find: 'finding', recall: 'ready', clear: 'idle' },
+  searching: { done: 'ready', find: 'finding', recall: 'ready', clear: 'idle' },
+  ready: { find: 'finding', recall: 'ready', clear: 'idle' }
+};
+const lyrics = machine('lyrics', 'idle', LYRICS);
+let lyricsEpoch = 0; // stale fetch completions check it and drop their answer
+
+// The self-update check. Every entry point (the alarm, the popup, an
+// install) lands on check; one already running wins and the rest join its
+// answer without a transition of their own, so one GitHub sequence serves a
+// whole burst of callers.
+const UPDATE_CHECK = {
+  idle: { check: 'checking' },
+  checking: { settle: 'idle' }
+};
+const updateCheck = machine('update-check', 'idle', UPDATE_CHECK);
+let updateJob = null; // the promise every caller of the current burst joins
 
 function emptyState() {
   return { play: null, items: {}, gone: {}, names: {}, nameAt: {}, lyricsShift: null };
@@ -85,7 +156,7 @@ async function deriveRoom(code) {
   return { roomId: id, key };
 }
 
-async function seal(message) {
+async function seal(session, message) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const body = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, session.key, enc.encode(JSON.stringify(message))));
   const out = new Uint8Array(12 + body.length);
@@ -97,6 +168,7 @@ async function seal(message) {
 }
 
 async function open(text) {
+  const session = mySession();
   const bytes = Uint8Array.from(atob(JSON.parse(text).e), c => c.charCodeAt(0));
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, session.key, bytes.slice(12));
   return JSON.parse(dec.decode(plain));
@@ -124,12 +196,52 @@ function merge(incoming) {
   if (incoming.lyricsShift && validShift(incoming.lyricsShift) && newer(incoming.lyricsShift, state.lyricsShift)) {
     state.lyricsShift = { ...incoming.lyricsShift, value: clampShift(incoming.lyricsShift.value) };
   }
-  for (const [id, item] of Object.entries(incoming.items || {})) state.items[id] ||= item;
+  for (const [id, item] of Object.entries(incoming.items || {})) {
+    if (validItem(id, item)) state.items[id] = mergeItem(Object.hasOwn(state.items, id) ? state.items[id] : null, item);
+  }
   Object.assign(state.gone, incoming.gone);
   mergeNames(incoming);
   for (const id of Object.keys(state.gone)) delete state.items[id];
   lamport = Math.max(lamport, state.play?.v || 0, state.lyricsShift?.v || 0);
+  for (const item of Object.values(state.items)) lamport = Math.max(lamport, orderStamp(item).v);
   return { playChanged: state.play !== beforePlay, shiftChanged: state.lyricsShift !== beforeShift };
+}
+
+const clip = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+const orderStamp = item => ({ v: Number(item.ov) || 0, by: typeof item.ow === 'string' ? item.ow : '' });
+const metaOf = item => [item.title || '', item.artist || '', item.art || ''];
+const metaAbove = (a, b) => {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return false;
+};
+
+// An item from a peer must name itself by its key and carry a real place and
+// version; anything else is ignored the same way by every peer, so a broken
+// or hostile peer cannot split the Jam (one peer keeping a bad value another
+// rejects), freeze the version counter with a huge stamp, or reach a
+// prototype through a key like "__proto__".
+const VERSION_MAX = 2 ** 40;
+const text = value => value === undefined || typeof value === 'string';
+function validItem(id, item) {
+  return Boolean(
+    item && typeof item === 'object' && item.id === id && id !== '__proto__'
+    && typeof item.videoId === 'string' && item.videoId && Number.isFinite(item.order)
+    && (item.ov === undefined || (Number.isSafeInteger(item.ov) && item.ov >= 0 && item.ov < VERSION_MAX))
+    && text(item.ow) && text(item.title) && text(item.artist) && text(item.art)
+  );
+}
+
+function mergeItem(have, incoming) {
+  if (!have) return incoming;
+  let out = have;
+  if (newer(orderStamp(incoming), orderStamp(have))) {
+    out = { ...out, order: incoming.order, ov: incoming.ov, ow: incoming.ow };
+  }
+  if (metaAbove(metaOf(incoming), metaOf(out))) {
+    const [title, artist, art] = metaOf(incoming);
+    out = { ...out, title, artist, art };
+  }
+  return out;
 }
 
 const finite = value => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
@@ -169,11 +281,37 @@ function commit(playChanged) {
   if (playChanged) {
     pushTarget();
     syncLyrics();
+    endOfSongPlayed();
   }
   pushQueue();
   persist();
   broadcast();
   notify();
+}
+
+// A new write (the next song was adopted, or someone acted): the wait is
+// moot.
+function endOfSongPlayed() {
+  if (!endOfSong.is('waiting')) return;
+  clearTimeout(endOfSong.data.timer);
+  endOfSong.go('played');
+}
+
+function endOfSongReset() {
+  if (endOfSong.is('waiting')) clearTimeout(endOfSong.data.timer);
+  endOfSong.go('reset');
+}
+
+// The wait for YTM's autoplay is over: whatever was queued meanwhile plays
+// now, and only a truly empty queue stops the Jam (the stop is a write like
+// any other, so the machine hears it as played and is idle again).
+function onEndWaitDue() {
+  if (!endOfSong.is('waiting')) return; // a new write got there first
+  if (popHead()) return; // its new write clears the wait
+  const { key } = endOfSong.data;
+  endOfSong.go('due'); // the wait is over: nothing came
+  const last = state.play;
+  if (last && last.playing && writeKey(last) === key) setPlay({ playing: false, pos: 0, at: serverNow() });
 }
 
 function positionNow(play) {
@@ -186,6 +324,11 @@ function playNow(song, extra = {}) {
     videoId: song.videoId, title: song.title || '', artist: song.artist || '', art: song.art || '',
     playing: true, pos: 0, at: serverNow() + SONG_LEAD, ...extra
   });
+}
+
+function place(item, order) {
+  lamport += 1;
+  state.items[item.id] = { ...state.items[item.id], order, ov: lamport, ow: writer };
 }
 
 function popHead() {
@@ -209,7 +352,8 @@ function stepBack(play) {
 }
 
 function handleIntent(intent) {
-  if (!session || status === 'ended') return;
+  const session = mySession();
+  if (!session || conn.is('ended')) return;
   const play = state.play;
   switch (intent.kind) {
     // Positions come from the page and media keys; a non-number would turn
@@ -230,24 +374,45 @@ function handleIntent(intent) {
       if (intent.auto && session.role !== 'host') break;
       playNow(intent.song);
       break;
-    case 'meta':
-      if (play?.videoId === intent.song.videoId && !play.title && intent.song.title) setPlay(intent.song);
+    case 'meta': {
+      // The title of a song YTM knew only by id: Now playing, and queued
+      // copies missing their title or artist. Only missing fields are filled.
+      const song = intent.song || {};
+      if (typeof song.videoId !== 'string' || !song.title || typeof song.title !== 'string') break;
+      let filled = false;
+      for (const item of Object.values(state.items)) {
+        if (item.videoId !== song.videoId || (item.title && item.artist)) continue;
+        const named = { ...item, title: item.title || clip(song.title, 300), artist: item.artist || clip(song.artist, 300) };
+        if (!metaAbove(metaOf(named), metaOf(item))) continue;
+        state.items[item.id] = mergeItem(item, named);
+        filled = true;
+      }
+      if (play?.videoId === song.videoId && !play.title) setPlay(song);
+      else if (filled) commit(false);
       break;
+    }
     case 'ended': {
-      if (session.role !== 'host' || popHead()) break;
+      if (session.role !== 'host') break;
+      if (popHead()) break;
+      const key = writeKey(play);
+      // The page repeating itself for the same write (a tab reloaded
+      // mid-wait, or this worker restarted and the page asked again): YTM
+      // was already asked for the next song, and asking again could skip one.
+      if (endOfSong.is('waiting') && endOfSong.data.key === key) {
+        endOfSong.go('report', endOfSong.data);
+        break;
+      }
       // With autoplay off YTM has nothing next. Stop the Jam at the song's
       // start, as YTM does, instead of leaving it "playing" past the end,
       // where Play would read as Pause and every player sits unstarted.
-      const stopIfStill = () => {
-        if (session && status !== 'ended' && state.play && play && state.play.v === play.v && state.play.by === play.by && state.play.playing) {
+      if (intent.again) {
+        if (state.play && state.play.v === play.v && state.play.by === play.by && state.play.playing) {
           setPlay({ playing: false, pos: 0, at: serverNow() });
         }
-      };
-      // A repeat means the first answer was lost (this worker restarted):
-      // YTM was already asked for the next song, so asking again could skip one.
-      if (intent.again) return stopIfStill();
+        break;
+      }
       sendPage({ type: 'native', cmd: 'next' });
-      setTimeout(stopIfStill, END_STOP_AFTER);
+      endOfSong.go('ask', { key, timer: setTimeout(onEndWaitDue, END_STOP_AFTER) });
       break;
     }
     case 'next':
@@ -262,10 +427,36 @@ function handleIntent(intent) {
       const live = queue();
       const order = intent.next ? (live[0]?.order ?? 1) - 1 : (live.at(-1)?.order ?? 0) + 1;
       const id = crypto.randomUUID();
-      const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
       const { videoId, title, artist, art } = intent.song || {};
       if (typeof videoId !== 'string' || !videoId) break;
-      state.items[id] = { id, videoId: text(videoId, 64), title: text(title, 300), artist: text(artist, 300), art: text(art, 1000), order, by: session.peer, byName: session.name };
+      state.items[id] = { id, videoId: clip(videoId, 64), title: clip(title, 300), artist: clip(artist, 300), art: clip(art, 1000), order, by: session.peer, byName: session.name };
+      commit(false);
+      break;
+    }
+    case 'move': {
+      // Drag and drop: put the item just before `before` (null: at the end).
+      // It takes an order between its new neighbours; when none is left
+      // between them (equal orders, or halved too often), the whole queue is
+      // renumbered in its new sequence.
+      const item = Object.hasOwn(state.items, intent.id) ? state.items[intent.id] : null;
+      const live = queue();
+      const rest = live.filter(other => other.id !== item?.id);
+      const at = intent.before == null ? rest.length : rest.findIndex(other => other.id === intent.before);
+      // Gone, or dropped on a song just removed: the panel showed the drop
+      // already, so it is told the queue as it is.
+      if (!item || at < 0 || live[at]?.id === item.id) {
+        pushQueue();
+        break;
+      }
+      const lo = rest[at - 1]?.order;
+      const hi = rest[at]?.order;
+      const order = lo === undefined ? (hi === undefined ? 0 : hi - 1) : hi === undefined ? lo + 1 : lo + (hi - lo) / 2;
+      if ((lo === undefined || order > lo) && (hi === undefined || order < hi)) {
+        place(item, order);
+      } else {
+        rest.splice(at, 0, item);
+        rest.forEach((other, i) => place(other, i));
+      }
       commit(false);
       break;
     }
@@ -324,10 +515,14 @@ function mergeChat(incoming) {
 }
 
 function sendChat(text) {
-  if (!session || status === 'ended' || typeof text !== 'string') return;
+  const session = mySession();
+  if (!session || conn.is('ended') || typeof text !== 'string') return;
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > CHAT_MAX_LEN) return;
-  const msg = { id: crypto.randomUUID(), by: session.peer, name: session.name, text: trimmed, at: serverNow() };
+  // The clock estimate can step back a little when a better sample comes in;
+  // a person's own messages must still keep the order they were sent in.
+  lastChatAt = Math.max(serverNow(), lastChatAt + 1);
+  const msg = { id: crypto.randomUUID(), by: session.peer, name: session.name, text: trimmed, at: lastChatAt };
   mergeChat([msg]);
   send({ t: 'chat', msg });
   pushChat([msg]);
@@ -354,7 +549,13 @@ function sendChatHistory() {
 // ---------- relay ----------
 
 async function send(message) {
-  if (ws?.readyState === WebSocket.OPEN) ws.send(await seal(message));
+  const session = mySession();
+  const socket = ws;
+  const gen = wsGeneration;
+  if (!session || socket?.readyState !== WebSocket.OPEN) return;
+  const frame = await seal(session, message);
+  if (gen !== wsGeneration || ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+  socket.send(frame);
 }
 
 // The relay drops frames over 64 KB, and a long queue alone passes that
@@ -384,36 +585,43 @@ function sendChunked(field, entries) {
   if (size) send({ t: 'state', state: { [field]: chunk } });
 }
 
-function connect() {
-  const generation = ++wsGeneration;
-  ws?.close();
+// Enter `connecting` (from a session being built, a live socket the
+// heartbeat gave up on, or the backoff timer): build the socket. The
+// generation guards the socket's events against the state that made it.
+function connect(session, attempt) {
+  if (!conn.is('joining', 'live', 'backoff')) return;
+  const gen = ++wsGeneration;
+  ws?.close(); // a silent drop abandons its socket; leaving closed it already
+  clearInterval(pingTimer);
+  peers = [];
+  conn.go(conn.is('joining') ? 'ready' : conn.is('live') ? 'silent' : 'retry', { session, attempt, gen });
   const relay = session.relay || RELAY;
   const socket = new WebSocket(`${relay.replace(/^http/, 'ws')}/rooms/${session.roomId}?role=${session.role}&peer=${session.peer}`);
   ws = socket;
-  status = reconnectAttempt ? 'reconnecting' : 'connecting';
+  pushQueue();
   notify();
 
   socket.onopen = () => {
-    if (generation !== wsGeneration) return;
+    if (gen !== wsGeneration || !conn.is('connecting')) return;
     lastHeard = Date.now();
-    reconnectAttempt = 0;
-    status = 'live';
+    conn.go('open', { session: conn.data.session, gen, attempt: 0 }); // a live socket starts the backoff over
     clock.samples = [];
     burstPing();
     send({ t: 'hello' });
     broadcast();
     sendChatHistory();
+    pushQueue();
     notify();
   };
 
   socket.onmessage = async event => {
-    if (generation !== wsGeneration) return;
+    if (gen !== wsGeneration) return;
     lastHeard = Date.now();
     const text = event.data;
     if (text.startsWith('{"e"')) {
       let message;
       try { message = await open(text); } catch { return; }
-      if (generation === wsGeneration) receive(message);
+      if (gen === wsGeneration) receive(message);
       return;
     }
     const message = JSON.parse(text);
@@ -427,13 +635,29 @@ function connect() {
   };
 
   socket.onclose = () => {
-    if (generation !== wsGeneration || status === 'ended' || !session) return;
-    status = 'reconnecting';
-    peers = [];
+    if (gen !== wsGeneration || !conn.is('connecting', 'live')) return;
+    const { session, attempt } = conn.data;
+    closeSocket();
+    // The relay replaces a peer by id, so the next attempt is a fresh join.
+    const nextAttempt = attempt + 1;
+    const timer = setTimeout(() => {
+      if (conn.is('backoff') && conn.data.timer === timer) connect(session, nextAttempt);
+    }, RECONNECT_MS[Math.min(nextAttempt - 1, RECONNECT_MS.length - 1)]);
+    conn.go('close', { session, attempt: nextAttempt, timer });
+    pushQueue();
     notify();
-    const delay = RECONNECT_MS[Math.min(reconnectAttempt++, RECONNECT_MS.length - 1)];
-    setTimeout(() => generation === wsGeneration && session && connect(), delay);
   };
+}
+
+// Tear the socket side down: a new connection or none at all must never
+// inherit a live heartbeat or a half-open socket.
+function closeSocket() {
+  wsGeneration++;
+  ws?.close();
+  ws = null;
+  clearInterval(pingTimer);
+  pingTimer = null;
+  peers = [];
 }
 
 function receive(message) {
@@ -447,6 +671,7 @@ function receive(message) {
     if (playChanged) {
       pushTarget();
       syncLyrics();
+      endOfSongPlayed();
     } else if (shiftChanged) {
       pushLyrics();
     }
@@ -467,7 +692,7 @@ function receive(message) {
     }
     return;
   }
-  if (message.t === 'native' && session.role === 'host') {
+  if (message.t === 'native' && mySession()?.role === 'host') {
     if (message.cmd === 'next' && popHead()) return;
     sendPage({ type: 'native', cmd: message.cmd });
   }
@@ -476,10 +701,9 @@ function receive(message) {
 // ---------- clock ----------
 
 function ping() {
-  if (ws?.readyState !== WebSocket.OPEN) return;
+  if (!conn.is('live') || ws?.readyState !== WebSocket.OPEN) return;
   if (Date.now() - lastHeard > SILENT_MAX) {
-    reconnectAttempt++;
-    connect(); // abandons the dead socket; the relay replaces it by peer id
+    connect(mySession(), conn.data.attempt + 1); // abandons the dead socket; the relay replaces it by peer id
     return;
   }
   ws.send(`{"t":"ping","c":${Date.now()}}`);
@@ -516,7 +740,7 @@ function currentShift(videoId) {
 }
 
 function setLyricsShift(videoId, delta) {
-  if (!session || status === 'ended' || !state.play?.videoId) return;
+  if (!mySession() || conn.is('ended') || !state.play?.videoId) return;
   if (videoId && videoId !== state.play.videoId) return;
   if (typeof delta !== 'number' || !Number.isFinite(delta)) return;
   const id = state.play.videoId;
@@ -536,15 +760,16 @@ function cacheLyrics(videoId, result) {
 }
 
 function pushLyrics() {
-  if (!session || status === 'ended' || !state.play?.videoId) {
+  if (!mySession() || conn.is('ended') || !state.play?.videoId) {
     sendPage({ type: 'lyrics', lyrics: null });
     return;
   }
   const videoId = state.play.videoId;
   const shift = currentShift(videoId);
   const cached = lyricsCache.get(videoId);
-  if (cached) {
-    sendPage({ type: 'lyrics', lyrics: { videoId, status: 'ready', ...cached, shift } });
+  const answer = cached || (lyrics.is('ready') && lyrics.data.videoId === videoId ? lyrics.data.result : null);
+  if (answer) {
+    sendPage({ type: 'lyrics', lyrics: { videoId, status: 'ready', ...answer, shift } });
   } else {
     sendPage({
       type: 'lyrics',
@@ -553,23 +778,15 @@ function pushLyrics() {
   }
 }
 
-function clearTitleWaiter() {
-  if (!titleWaiter) return;
-  clearTimeout(titleWaiter.timer);
-  titleWaiter.resolve(false);
-  titleWaiter = null;
+// Every exit from `finding` clears its title timer.
+function lyricsGo(event, data) {
+  if (lyrics.is('finding') && lyrics.data.timer) clearTimeout(lyrics.data.timer);
+  return lyrics.go(event, data);
 }
 
-function waitForTitle(videoId) {
-  if (state.play?.videoId === videoId && state.play.title) return Promise.resolve(true);
-  clearTitleWaiter();
-  return new Promise(resolve => {
-    const timer = setTimeout(() => {
-      if (titleWaiter?.videoId === videoId) titleWaiter = null;
-      resolve(state.play?.videoId === videoId);
-    }, LYRICS_TITLE_WAIT);
-    titleWaiter = { videoId, resolve, timer };
-  });
+function clearLyrics() {
+  lyricsEpoch++;
+  lyricsGo('clear');
 }
 
 function requestYtmLyrics(videoId) {
@@ -590,6 +807,13 @@ function requestYtmLyrics(videoId) {
     set.add(done);
     sendPage({ type: 'lyrics-ytm', videoId });
   });
+}
+
+// The tab died mid-question: it can never answer, and waiting out the
+// timeout would delay the LRCLIB search by 15 s for a reload that reconnects
+// within a second.
+function flushYtmWaiters() {
+  for (const set of [...ytmWaiters.values()]) for (const done of [...set]) done(null);
 }
 
 function resolveYtmLyrics(message) {
@@ -653,12 +877,33 @@ async function fetchLrclib(title, artist, duration) {
   return { records, complete: true };
 }
 
-async function lookupLyrics(videoId) {
-  const stillHere = await waitForTitle(videoId);
-  if (!stillHere || !session || status === 'ended' || state.play?.videoId !== videoId) return;
-  if (!port) return;
-  const ytm = await requestYtmLyrics(videoId);
-  if (!session || status === 'ended') return;
+// The 3 s the title gets: once it is up (or the wait is over - YTM's answer
+// carries one too) the tab is asked what it knows.
+function startLyricsFind(videoId) {
+  lyricsEpoch++;
+  const epoch = lyricsEpoch;
+  const timer = setTimeout(() => {
+    if (lyrics.is('finding') && lyrics.data.epoch === epoch) startLyricsAsk(videoId, epoch);
+  }, LYRICS_TITLE_WAIT);
+  lyricsGo('find', { videoId, timer, epoch });
+  pushLyrics(); // the panel's "Finding lyrics..."
+  if (state.play?.videoId === videoId && state.play.title) startLyricsAsk(videoId, epoch);
+}
+
+function startLyricsAsk(videoId, epoch) {
+  if (!lyrics.is('finding') || lyrics.data.epoch !== epoch) return;
+  if (!port) { clearLyrics(); return; }
+  lyricsGo('title', { videoId, epoch });
+  requestYtmLyrics(videoId).then(ytm => {
+    if (!lyrics.is('asking') || lyrics.data.epoch !== epoch) return;
+    lyrics.go(ytm ? 'ytm' : 'miss', { videoId, epoch, ytm });
+    startLyricsSearch();
+  });
+}
+
+async function startLyricsSearch() {
+  if (!lyrics.is('searching')) return;
+  const { videoId, epoch, ytm } = lyrics.data;
   const play = state.play?.videoId === videoId ? state.play : null;
   const title = play?.title || ytm?.title || '';
   const artist = play?.artist || ytm?.artist || '';
@@ -671,42 +916,44 @@ async function lookupLyrics(videoId) {
     ytmTimed: ytm?.ytmTimed || null,
     ytmPlain: ytm?.ytmPlain || null
   });
-  const current = session && status !== 'ended' && state.play?.videoId === videoId;
   // Cache only answers; when every source failed (offline, no tab), show
-  // the miss now and try again next time the song comes up.
-  // A rate-limited LRCLIB answer may be missing the right record.
+  // the miss now and try again next time the song comes up. A rate-limited
+  // LRCLIB answer may be missing the right record. Either way the machine
+  // keeps the answer until the song changes, so shifts can re-push it.
   if (complete && (ytm || lrclib.length)) cacheLyrics(videoId, result);
-  if (current && lyricsCache.has(videoId)) pushLyrics();
-  else if (current) sendPage({ type: 'lyrics', lyrics: { videoId, status: 'ready', ...result, shift: currentShift(videoId) } });
+  if (!lyrics.is('searching') || lyrics.data.epoch !== epoch) return; // the song moved on
+  lyrics.go('done', { videoId, result });
+  if (state.play?.videoId === videoId) pushLyrics();
 }
 
 function syncLyrics() {
-  if (!session || status === 'ended' || !state.play?.videoId) {
-    activeLyricsId = null;
-    clearTitleWaiter();
+  if (!mySession() || conn.is('ended') || !state.play?.videoId) {
+    clearLyrics();
     sendPage({ type: 'lyrics', lyrics: null });
     return;
   }
   const videoId = state.play.videoId;
-  if (titleWaiter?.videoId === videoId && state.play.title) {
-    const waiter = titleWaiter;
-    titleWaiter = null;
-    clearTimeout(waiter.timer);
-    waiter.resolve(true);
-  }
-  if (videoId !== activeLyricsId) {
-    activeLyricsId = videoId;
-    pushLyrics();
-  }
-  if (lyricsCache.has(videoId)) {
-    cacheLyrics(videoId, lyricsCache.get(videoId));
+  // The song being fetched is already on its way; the title arriving just
+  // starts the ask early.
+  if (lyrics.data.videoId === videoId && lyrics.is('finding', 'asking', 'searching')) {
+    if (lyrics.is('finding') && state.play.title) startLyricsAsk(videoId, lyrics.data.epoch);
     return;
   }
-  if (!port || lyricsInFlight.has(videoId)) return;
-  const job = lookupLyrics(videoId).finally(() => {
-    lyricsInFlight.delete(videoId);
-  });
-  lyricsInFlight.set(videoId, job);
+  const cached = lyricsCache.get(videoId);
+  if (cached) {
+    cacheLyrics(videoId, cached); // the LRU touches on use
+    if (!(lyrics.is('ready') && lyrics.data.videoId === videoId)) lyricsGo('recall', { videoId, result: cached });
+    pushLyrics();
+    return;
+  }
+  if (lyrics.is('ready') && lyrics.data.videoId === videoId) {
+    pushLyrics();
+    return;
+  }
+  if (!port) return;
+  // A different song, an uncacheable answer from last time, or nothing:
+  // start over from the beginning.
+  startLyricsFind(videoId);
 }
 
 // ---------- page ----------
@@ -716,17 +963,25 @@ function sendPage(message) {
 }
 
 function pushTarget() {
-  sendPage({ type: 'target', play: state.play, offset: clock.offset, role: session?.role || null });
+  sendPage({ type: 'target', play: state.play, offset: clock.offset, role: mySession()?.role || null });
 }
 
 function pushQueue() {
+  const session = mySession();
+  // An ended Jam stays on the panel ("Jam ended") until the person is done.
+  const shown = session || (conn.is('ended') ? conn.data : null);
+  for (const item of queue()) {
+    if ((item.title && item.artist) || metaAsked.has(item.id) || !port) continue;
+    metaAsked.add(item.id);
+    sendPage({ type: 'meta-request', videoId: item.videoId });
+  }
   const partnerPeers = peers.filter(p => p.peer !== session?.peer).map(p => ({ peer: p.peer, name: state.names[p.peer] || 'Guest' }));
   sendPage({
     type: 'jam',
-    jam: session ? {
-      code: session.code, role: session.role, status,
+    jam: shown ? {
+      code: shown.code, role: shown.role, status: snapshot().status,
       partners: partnerPeers.map(p => p.name), partnerPeers,
-      queue: queue(), nowPlaying: state.play, me: session.peer, myName: session.name,
+      queue: queue(), nowPlaying: state.play, me: shown.peer, myName: shown.name,
       names: { ...state.names }
     } : null
   });
@@ -738,13 +993,17 @@ function pushQueue() {
 function pushChat(live = []) {
   const messages = chatList();
   sendPage({ type: 'chat', messages, live });
-  if (session) chrome.storage.session.set({ jamChat: messages });
+  if (mySession()) chrome.storage.session.set({ jamChat: messages });
 }
 
 chrome.runtime.onConnect.addListener(newPort => {
   if (newPort.name !== 'ytm-jam') return;
-  if (port) sendPage({ type: 'target', play: null, role: null });
+  if (port) {
+    sendPage({ type: 'target', play: null, role: null });
+    flushYtmWaiters(); // the replaced tab's answers are ignored once port moves on
+  }
   port = newPort;
+  metaAsked.clear(); // a new tab: its page has not been asked anything
   // A tab can reconnect before a restarted worker has restored the Jam, and
   // its first messages may be presses it held while the worker was down.
   // Handle every message after restore, in order.
@@ -763,7 +1022,9 @@ chrome.runtime.onConnect.addListener(newPort => {
     }
   }));
   newPort.onDisconnect.addListener(() => {
-    if (newPort === port) port = null;
+    if (newPort !== port) return;
+    port = null;
+    flushYtmWaiters(); // the tab that could answer is gone
   });
 });
 
@@ -774,22 +1035,27 @@ function makeCode() {
   return [...bytes].map(b => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
 }
 
+let beginSeq = 0;
+
 async function begin(code, role, name) {
-  await leave(false);
+  const req = ++beginSeq;
+  leaveNow(); // another Jam live? announce its end to its room, close it
+  conn.go('begin', { code, role, name, req });
   const { roomId, key } = await deriveRoom(code);
+  if (!conn.is('joining') || conn.data.req !== req) return; // another begin won
   const stored = await chrome.storage.local.get(['peer', 'relay']); // relay: dev override
+  if (!conn.is('joining') || conn.data.req !== req) return;
   const peer = stored.peer || crypto.randomUUID();
   await chrome.storage.local.set({ peer, name });
-  session = { code, role, name, peer, roomId, key, relay: stored.relay };
+  if (!conn.is('joining') || conn.data.req !== req) return;
   state = emptyState();
   state.names[peer] = name;
   state.nameAt[peer] = Date.now();
   chat = new Map();
+  lastChatAt = 0;
   lamport = 0;
   writer = crypto.randomUUID();
-  endedReason = '';
-  reconnectAttempt = 0;
-  connect();
+  connect({ code, role, name, peer, roomId, key, relay: stored.relay }, 0);
   sendPage({ type: 'seed' });
   pushTarget();
   pushQueue();
@@ -798,16 +1064,17 @@ async function begin(code, role, name) {
   persist();
 }
 
+// The relay ended or refused the room. What the popup still shows stays
+// (code, role, name, why); nothing else does.
 function end(reason) {
-  endedReason = reason;
-  status = 'ended';
-  wsGeneration++;
-  ws?.close();
-  ws = null;
-  clearInterval(pingTimer);
+  if (!conn.is('live')) return;
+  closeSocket();
   chat = new Map();
-  activeLyricsId = null;
-  clearTitleWaiter();
+  lastChatAt = 0;
+  clearLyrics();
+  endOfSongReset();
+  const { code, role, name, peer } = conn.data.session;
+  conn.go('died', { code, role, name, peer, reason });
   sendPage({ type: 'target', play: null, role: null });
   pushQueue();
   pushChat();
@@ -816,25 +1083,35 @@ function end(reason) {
   chrome.storage.session.remove(['jam', 'jamChat']);
 }
 
-async function leave(announce = true) {
-  if (!session) return;
-  if (announce && session.role === 'host' && ws?.readyState === WebSocket.OPEN) ws.send('{"t":"end"}');
-  if (announce) end('left');
-  session = null;
+// Leave the Jam - the popup's Leave, its Done, or another begin replacing
+// it. The host announces the end to the room: its partners must not wait
+// out the relay's 30 s grace for a host who is clearly not coming back.
+function leaveNow() {
+  const session = mySession();
+  if (session && session.role === 'host' && ws?.readyState === WebSocket.OPEN) ws.send('{"t":"end"}');
+  if (conn.is('connecting', 'live', 'backoff')) closeSocket();
+  if (conn.is('backoff')) clearTimeout(conn.data.timer);
+  if (!conn.is('idle')) conn.go('leave');
   state = emptyState();
   chat = new Map();
-  activeLyricsId = null;
-  clearTitleWaiter();
-  status = 'idle';
-  peers = [];
+  lastChatAt = 0;
+  clearLyrics();
+  endOfSongReset();
+  pushTarget();
   pushQueue();
   pushChat();
   pushLyrics();
   notify();
+  chrome.storage.session.remove(['jam', 'jamChat']);
+}
+
+async function leave() {
+  leaveNow();
   await chrome.storage.session.remove(['jam', 'jamChat']);
 }
 
 function persist() {
+  const session = mySession();
   if (!session) return;
   const { key, ...rest } = session;
   chrome.storage.session.set({ jam: { session: rest, state, lamport } });
@@ -842,24 +1119,40 @@ function persist() {
 
 async function restore() {
   const { jam, jamChat } = await chrome.storage.session.get(['jam', 'jamChat']);
-  if (!jam || session) return;
+  if (!jam || !conn.is('idle')) return;
   const { key } = await deriveRoom(jam.session.code);
-  session = { ...jam.session, key };
+  if (!conn.is('idle')) return;
+  const { code, role, name } = jam.session;
+  conn.go('begin', { code, role, name, req: 0 }); // req 0: no popup begin can carry it
   state = { ...emptyState(), ...jam.state };
   chat = new Map();
   if (Array.isArray(jamChat)) mergeChat(jamChat);
+  lastChatAt = 0;
+  for (const m of chat.values()) if (m.by === jam.session.peer) lastChatAt = Math.max(lastChatAt, m.at);
   lamport = jam.lamport;
-  connect();
+  connect({ ...jam.session, key }, 0);
   pushTarget();
   pushQueue();
   pushChat();
   syncLyrics();
 }
 
+// What the popup and the panel call the machine's state. A retry, waiting or
+// already dialling, is reconnecting until the Jam is live again.
+function statusOf() {
+  if (conn.is('connecting')) return conn.data.attempt > 0 ? 'reconnecting' : 'connecting';
+  return { idle: 'idle', joining: 'connecting', live: 'live', backoff: 'reconnecting', ended: 'ended' }[conn.state];
+}
+
 function snapshot() {
+  const session = mySession();
+  const shown = conn.is('joining', 'ended') ? conn.data : {};
   return {
-    status, endedReason,
-    code: session?.code || null, role: session?.role || null, name: session?.name || null,
+    status: statusOf(),
+    endedReason: conn.is('ended') ? conn.data.reason : '',
+    code: session?.code || shown.code || null,
+    role: session?.role || shown.role || null,
+    name: session?.name || shown.name || null,
     partners: peers.filter(p => p.peer !== session?.peer).map(p => state.names[p.peer] || 'Guest'),
     nowPlaying: state.play, queueLength: queue().length, rtt: Number.isFinite(clock.rtt) ? clock.rtt : null,
     hasTab: Boolean(port)
@@ -883,17 +1176,28 @@ const showBadge = update => Promise.all([
 // popup and shows an arrow on the toolbar icon when a version is waiting. A
 // failed check keeps the last answer, so a known update does not disappear.
 async function refreshUpdate() {
-  const { update: last } = await chrome.storage.local.get('update');
-  let update;
-  try {
-    const { state, changed, checkedAt } = await checkForUpdate();
-    update = { state, count: changed.length, checkedAt };
-  } catch (error) {
-    update = { ...(last || { state: 'current', count: 0 }), error: error.message, checkedAt: Date.now() };
-  }
-  await chrome.storage.local.set({ update });
-  await showBadge(update);
-  return update;
+  if (updateCheck.is('checking')) return updateJob; // join the check in flight
+  updateCheck.go('check');
+  const job = (async () => {
+    try {
+      const { update: last } = await chrome.storage.local.get('update');
+      let update;
+      try {
+        const { state, changed, checkedAt } = await checkForUpdate();
+        update = { state, count: changed.length, checkedAt };
+      } catch (error) {
+        update = { ...(last || { state: 'current', count: 0 }), error: error.message, checkedAt: Date.now() };
+      }
+      await chrome.storage.local.set({ update });
+      await showBadge(update);
+      return update;
+    } finally {
+      updateJob = null;
+      if (updateCheck.is('checking')) updateCheck.go('settle', { update: null });
+    }
+  })();
+  if (updateCheck.is('checking')) updateJob = job;
+  return job;
 }
 
 // Chrome forgets badge text when it restarts.
@@ -902,32 +1206,37 @@ chrome.storage.local.get('update').then(({ update }) => showBadge(update));
 // The service worker starts often; creating the alarm again would restart
 // its clock each time, so create it only once.
 chrome.alarms.get('update-check').then(alarm => alarm || chrome.alarms.create('update-check', { delayInMinutes: 1, periodInMinutes: UPDATE_EVERY_MIN }));
-chrome.alarms.onAlarm.addListener(alarm => alarm.name === 'update-check' && refreshUpdate());
+chrome.alarms.onAlarm.addListener(alarm => alarm.name === 'update-check' && refreshUpdate().catch(() => {}));
 
 // After an update or reload the content scripts in open YouTube Music tabs
 // are cut off from the new extension; reloading the tabs brings new ones in.
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   if (reason !== 'update') return;
   for (const tab of await chrome.tabs.query({ url: 'https://music.youtube.com/*' })) chrome.tabs.reload(tab.id);
-  refreshUpdate();
+  refreshUpdate().catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   if (message.type === 'check-update') {
-    refreshUpdate().then(reply);
+    refreshUpdate().then(reply, error => reply({ error: error?.message || 'Update check failed' }));
     return true;
   }
   if (message.type === 'reload-after-update') {
     // Leave properly first: a Host that just vanished would strand Guests
     // for the relay's 30 s grace instead of ending the Jam at once.
-    leave().finally(() => chrome.runtime.reload());
+    restoring.then(() => leave()).finally(() => chrome.runtime.reload());
     return false;
   }
   (async () => {
+    // A popup message must meet the Jam that is coming back, not an idle
+    // worker that is still reading it from storage.
+    await restoring;
     if (message.type === 'start') await begin(makeCode(), 'host', message.name);
     if (message.type === 'join') await begin(message.code.toUpperCase().replace(/[^A-Z0-9]/g, ''), 'guest', message.name);
     if (message.type === 'leave') await leave();
-    if (message.type === 'dismiss') { status = 'idle'; endedReason = ''; session = null; state = emptyState(); chat = new Map(); activeLyricsId = null; clearTitleWaiter(); pushChat(); pushLyrics(); }
+    // Done on the ended view - or on a stale popup while the Jam is live:
+    // either way the person is done with this Jam, so it is a leave.
+    if (message.type === 'dismiss') await leave();
     reply(snapshot());
   })();
   return true;

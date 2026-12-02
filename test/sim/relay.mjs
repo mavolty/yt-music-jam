@@ -3,11 +3,11 @@
 // ends see a close soon) and silent drops (half-open TCP: frames vanish and
 // each end notices only after its own timeout, possibly never).
 import vm from 'node:vm';
-import { RELAY_FILE, loadModule, makeDate } from './core.mjs';
+import { RELAY_FILE, loadModule, makeDate, MACHINE_HOOK } from './core.mjs';
 
 export const MAX_FRAME = 64 * 1024;
 
-export async function createRelay(sim, { latency = () => 30 } = {}) {
+export async function createRelay(sim, { latency = () => 30, machineHook } = {}) {
   const byServer = new WeakMap();
   const context = vm.createContext({
     Date: makeDate(() => sim.now),
@@ -24,6 +24,7 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
       return { 0: conn.client, 1: conn.server };
     }
   });
+  context[MACHINE_HOOK] = machineHook;
   const { Room } = (await loadModule(RELAY_FILE, context)).namespace;
   const rooms = new Map();
   const log = { frames: 0, dropped: [], refused: [] };
@@ -50,8 +51,15 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
       close(code, reason) {
         if (conn.serverClosed) return;
         conn.serverClosed = true;
-        conn.entry?.sockets.delete(conn);
+        const entry = conn.entry;
         down(conn, { close: { code, reason } });
+        // A server-closed socket stays in getWebSockets() while CLOSING, until
+        // the close completes and the runtime delivers webSocketClose.
+        // A socket the room never accepted (a refusal) has no handler.
+        if (entry) sim.after(latency(), () => {
+          entry.sockets.delete(conn);
+          withRoom(entry, room => room.webSocketClose(conn.server, code, reason, true)).catch(e => sim.fail('relay', e));
+        }, 'net');
       }
     };
     conn.client = { conn };
@@ -73,9 +81,10 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
     if (conn.serverClosed || !conn.entry) return;
     conn.serverClosed = true;
     conn.entry.sockets.delete(conn);
-    const room = conn.entry.room;
-    (how === 'close' ? room.webSocketClose(conn.server, 1000, '', true) : room.webSocketError(conn.server, new Error(how)))
-      .catch(e => sim.fail('relay', e));
+    const op = room => (how === 'close'
+      ? room.webSocketClose(conn.server, 1000, '', true)
+      : room.webSocketError(conn.server, new Error(how)));
+    withRoom(conn.entry, op).catch(e => sim.fail('relay', e));
   }
 
   function up(conn, frame) {
@@ -87,29 +96,50 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
       if (frame.close) return serverLost(conn, 'close');
       log.frames++;
       if (frame.data.length > MAX_FRAME) log.dropped.push({ at: sim.now, size: frame.data.length });
-      conn.entry.room.webSocketMessage(conn.server, frame.data).catch(e => sim.fail('relay', e));
+      withRoom(conn.entry, room => room.webSocketMessage(conn.server, frame.data)).catch(e => sim.fail('relay', e));
     }, 'net');
   }
 
   function roomFor(roomId) {
     if (rooms.has(roomId)) return rooms.get(roomId);
-    const entry = { sockets: new Set(), storage: new Map(), alarmId: 0, alarmAt: null, room: null };
+    const entry = { sockets: new Set(), storage: new Map(), alarmId: 0, alarmAt: null, alarmReads: 0, alarmWrites: 0, deleteAlls: 0, room: null, ready: null };
+    rooms.set(roomId, entry);
+    return entry;
+  }
+
+  function scheduleAlarm(entry, time) {
+    if (entry.alarmId) sim.cancel(entry.alarmId);
+    entry.alarmAt = time;
+    entry.alarmId = sim.schedule(time, () => {
+      entry.alarmId = 0;
+      entry.alarmAt = null;
+      withRoom(entry, room => room.alarm()).catch(e => sim.fail('relay', e));
+    }, 'relay-alarm');
+  }
+
+  // The Durable Object state of one room: its storage and hibernating
+  // sockets. blockConcurrencyWhile holds every event back until the callback
+  // settles, as the platform does while a rebuilt Room rehydrates.
+  function makeState(entry) {
     const clone = v => (v === undefined ? undefined : structuredClone(v));
-    entry.room = new Room({
+    return {
       storage: {
         get: async key => clone(entry.storage.get(key)),
         put: async (key, value) => void entry.storage.set(key, clone(value)),
         delete: async key => entry.storage.delete(key),
-        deleteAll: async () => entry.storage.clear(),
-        getAlarm: async () => entry.alarmAt,
+        deleteAll: async () => { entry.deleteAlls++; entry.storage.clear(); },
+        getAlarm: async () => { entry.alarmReads++; return entry.alarmAt; },
+        // One alarm per room: setAlarm replaces it, deleteAlarm cancels it;
+        // it fires room.alarm() on virtual time.
         setAlarm: async time => {
+          entry.alarmWrites++;
+          scheduleAlarm(entry, time);
+        },
+        deleteAlarm: async () => {
+          entry.alarmWrites++;
           if (entry.alarmId) sim.cancel(entry.alarmId);
-          entry.alarmAt = time;
-          entry.alarmId = sim.schedule(time, () => {
-            entry.alarmId = 0;
-            entry.alarmAt = null;
-            entry.room.alarm().catch(e => sim.fail('relay', e));
-          }, 'relay-alarm');
+          entry.alarmId = 0;
+          entry.alarmAt = null;
         }
       },
       getWebSockets: () => [...entry.sockets].map(c => c.server),
@@ -117,10 +147,20 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
         const conn = byServer.get(server);
         conn.entry = entry;
         entry.sockets.add(conn);
+      },
+      blockConcurrencyWhile: fn => {
+        entry.ready = (entry.ready ?? Promise.resolve()).then(fn);
+        return entry.ready;
       }
-    });
-    rooms.set(roomId, entry);
-    return entry;
+    };
+  }
+
+  // An event reaches the room's Room, rebuilding the object first when a
+  // deploy or eviction wiped it (storage, the alarm and hibernating sockets
+  // survive both).
+  function withRoom(entry, op) {
+    const room = entry.room ?? (entry.room = new Room(makeState(entry)));
+    return Promise.resolve(entry.ready).then(() => op(room));
   }
 
   async function connect(url) {
@@ -128,7 +168,7 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
     const match = parsed.pathname.match(/^\/rooms\/([a-f0-9]{32})$/);
     if (!match) throw new Error(`bad relay url ${url}`);
     const entry = roomFor(match[1]);
-    const response = await entry.room.fetch({ url: parsed.href, headers: { get: () => 'websocket' } });
+    const response = await withRoom(entry, room => room.fetch({ url: parsed.href, headers: { get: () => 'websocket' } }));
     const conn = response.webSocket.conn;
     if (!conn.entry) {
       conn.entry = entry; // refused: only the refusal and close remain to deliver
@@ -139,6 +179,21 @@ export async function createRelay(sim, { latency = () => 30 } = {}) {
 
   return {
     rooms, log, connect, up,
+    // Evict the Room object the way a relay deploy or the runtime does:
+    // what was persisted stays, the next event rebuilds from it.
+    redeploy(roomId) {
+      const entry = rooms.get(roomId);
+      if (!entry) return false;
+      entry.room = null;
+      entry.ready = null;
+      return true;
+    },
+    setAlarm(roomId, time) {
+      const entry = rooms.get(roomId);
+      if (!entry) return false;
+      scheduleAlarm(entry, time);
+      return true;
+    },
     bind(conn, socket) {
       conn.bound = socket;
       for (const frame of conn.pendingToClient.splice(0)) down(conn, frame);
@@ -175,6 +230,13 @@ export function socketClass(sim, relay, track) {
       this.onopen = this.onmessage = this.onclose = this.onerror = null;
       this.conn = null;
       track?.(this);
+      relay.attempts = (relay.attempts || 0) + 1;
+      // The relay cannot be reached (it is down, or this network is): the
+      // browser fails the socket after a moment with 1006, never opening it.
+      if (relay.unreachable) {
+        sim.after(sim.rand.int(20, 200), () => this._deliver({ close: { code: 1006, reason: 'unreachable' } }, true), 'net');
+        return;
+      }
       relay.connect(url).then(conn => {
         this.conn = conn;
         if (this.readyState >= 2) return relay.up(conn, { close: { code: 1000, reason: 'closed early' } });

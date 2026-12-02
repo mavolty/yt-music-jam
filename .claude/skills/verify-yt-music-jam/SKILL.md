@@ -32,7 +32,7 @@ Only one run can be live at a time. `up` refuses if a run is live or if somethin
 $J doctor
 ```
 
-Read-only. Healthy means: the relay answers `YT Music Jam relay`, both pages are reachable, each profile's extension has the run's relay override, and each reports a player bar variant other than `none`. It also prints each profile's Jam status (`idle`, `live`, `ended`). Run it before the first drive, after anything surprising, and after any failed command. If a page is wedged (doctor healthy but probes stop changing), `$J down` and `$J up` again rather than hoping.
+Read-only. Healthy means: the relay answers `YT Music Jam relay`, both pages are reachable, each profile's extension has the run's relay override, each page has the Jam panel's host (content.js loaded without an error; a load error shows nowhere else), and each reports a player bar variant other than `none`. It also prints each profile's Jam status (`idle`, `live`, `ended`). Run it before the first drive, after anything surprising, and after any failed command. If a page is wedged (doctor healthy but probes stop changing), `$J down` and `$J up` again rather than hoping.
 
 ## Drive
 
@@ -56,6 +56,8 @@ Every command prints JSON. `--who A|B` picks the profile. A is the Host by conve
 | Nudge approximate lyrics timing (−/+ 0.25 s) | `$J lyrics-shift --who A --delta 0.25\|-0.25` |
 | Key press on a panel element (chat input, Send, a tab) | `$J panel-key --who B --target send --key " "` |
 | ▶ / ✕ on a queued song in the panel | `$J queue-act --who B --index 0 --action play\|remove` |
+| Song menu on any row of the page (⋮ or right-click) | `$J menu-add --who B --selector "ytmusic-player-queue-item" --nth 3 [--right true] [--next true]` |
+| Drag a queued row (or Alt+↑/↓) | `$J queue-drag --who A --from 2 --to 0\|end [--keys true]` |
 | Position difference A vs B | `$J drift --samples 20` |
 | Popup status / leave / end | `$J status --who B`, `$J leave --who A` |
 | Read-only page check | `$J eval --who B --js "document.querySelector('video').currentTime"` |

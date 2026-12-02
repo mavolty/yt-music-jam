@@ -11,8 +11,8 @@ from z3 import *
 OUT = []
 
 
-def check(thm_id, claim, build, timeout_ms=30000):
-    s = Solver()
+def check(thm_id, claim, build, timeout_ms=30000, solver=None):
+    s = solver() if solver else Solver()
     s.set("timeout", timeout_ms)
     build(s)
     r = s.check()
@@ -530,6 +530,109 @@ def t10b():
 
 
 # ---------------------------------------------------------------------------
+# T11: queue items with registers (drag and drop, titles filled later)
+# ---------------------------------------------------------------------------
+def t11():
+    """background.js mergeItem + merge(): per id an item holds an `order`
+    register stamped (ov, ow), last-writer-wins by `newer`, and a meta triple
+    (title, artist, art) that keeps the larger one (lexicographic order of
+    strings is total, so the triple is modelled as an Int under max). gone ids
+    delete items. A stamp names one order (T3b: a writer's versions strictly
+    increase; creation stamps (0, '') carry the order the item was created with,
+    and ids are unique), modelled as order = F(id, ov, ow) for an
+    uninterpreted F. Items failing validItem (non-finite order, a version
+    outside [0, 2^40), a key that is not their id) are dropped before merging
+    by every peer alike, so they are outside this model. Bounded: 3 ids."""
+    F = Function("F", IntSort(), IntSort(), IntSort(), RealSort())
+
+    def mk(name):
+        return [(Bool(f"{name}_has{k}"), Int(f"{name}_ov{k}"), Int(f"{name}_ow{k}"), Int(f"{name}_meta{k}"), Bool(f"{name}_g{k}"))
+                for k in range(IDS)]
+
+    def merge(x, y):
+        out = []
+        for k in range(IDS):
+            xh, xv, xw, xm, xg = x[k]
+            yh, yv, yw, ym, yg = y[k]
+            g = Or(xg, yg)
+            take_order = Or(Not(xh), And(yh, Or(yv > xv, And(yv == xv, yw > xw))))
+            v = If(take_order, yv, xv)
+            w = If(take_order, yw, xw)
+            m = If(Not(xh), ym, If(And(yh, ym > xm), ym, xm))
+            out.append((And(Or(xh, yh), Not(g)), v, w, m, g))
+        return out
+
+    def same(a, b):
+        diffs = []
+        for k in range(IDS):
+            ah, av, aw, am, ag = a[k]
+            bh, bv, bw, bm, bg = b[k]
+            diffs += [ah != bh, ag != bg,
+                      And(ah, Or(F(k, av, aw) != F(k, bv, bw), am != bm))]
+        return Not(Or(*diffs))
+
+    def reachable(s, st):
+        for k in range(IDS):
+            s.add(Implies(st[k][4], Not(st[k][0])))  # a gone id holds no item
+
+    X, Y, Z = mk("x"), mk("y"), mk("z")
+    check("T11a-comm", "queue item merge (order LWW register + growing title + tombstones) is commutative (bounded: 3 ids)",
+          lambda s: (reachable(s, X), reachable(s, Y), s.add(Not(same(merge(X, Y), merge(Y, X))))))
+    check("T11a-assoc", "queue item merge is associative (bounded: 3 ids)",
+          lambda s: (reachable(s, X), reachable(s, Y), reachable(s, Z),
+                     s.add(Not(same(merge(X, merge(Y, Z)), merge(merge(X, Y), Z))))))
+    check("T11a-idem", "queue item merge is idempotent (bounded: 3 ids)",
+          lambda s: (reachable(s, X), s.add(Not(same(merge(X, X), X)))))
+    XY = merge(X, Y)
+    check("T11b", "a removed song never comes back, whatever drags or titles arrive later (bounded: 3 ids, two merges)",
+          lambda s: (reachable(s, X), reachable(s, Y), reachable(s, Z), s.add(X[0][4]),
+                     s.add(Or(merge(XY, Z)[0][0], Not(merge(XY, Z)[0][4])))))
+    check("T11c", "a title, once a peer holds it, is never lost or replaced by a smaller one (bounded: 3 ids)",
+          lambda s: (reachable(s, X), reachable(s, Y), s.add(X[0][0], Not(Y[0][4]), Not(X[0][4])),
+                     s.add(XY[0][3] < X[0][3])))
+
+    def lamport(s):
+        lam, seen = Ints("t11_lam t11_seen")
+        merged = If(seen > lam, seen, lam)  # merge: lamport = max(lamport, every item's ov)
+        mine = merged + 1                    # place(): lamport += 1; ov = lamport
+        s.add(Not(mine > seen))
+    check("T11d", "a drag made after merging another's drag has a larger version, so it wins everywhere", lamport)
+
+    # broadcast() sends gone and items as separate frames; each is merged on
+    # its own. A piece is the same state with the other part empty.
+    def piece(st, keep_items):
+        return [(And(h, keep_items), v, w, m, And(g, Not(keep_items))) for (h, v, w, m, g) in st]
+    check("T11e", "a state merged as its gone piece and its items piece, in either order, equals merging it whole (bounded: 3 ids)",
+          lambda s: (reachable(s, X), reachable(s, Y),
+                     s.add(Or(Not(same(merge(merge(X, piece(Y, True)), piece(Y, False)), merge(X, Y))),
+                              Not(same(merge(merge(X, piece(Y, False)), piece(Y, True)), merge(X, Y)))))))
+
+
+def t12():
+    """background.js `move`: order = lo + (hi - lo) / 2 between the new
+    neighbours, used only if lo < order < hi; otherwise the queue renumbers.
+    In IEEE-754 doubles: claim the midpoint never falls outside [lo, hi], and it
+    is strictly inside whenever any double lies strictly between lo and hi and
+    hi - lo does not overflow. So renumbering happens only when the gap is
+    really used up (about 50 halvings), never as a rounding accident."""
+    def build(s):
+        lo, hi, between = FPs("lo hi between", Float64())
+        rm = RNE()
+        for x in (lo, hi):
+            s.add(Not(fpIsInf(x)), Not(fpIsNaN(x)))
+        s.add(fpLT(lo, hi))
+        diff = fpSub(rm, hi, lo)
+        s.add(Not(fpIsInf(diff)))
+        mid = fpAdd(rm, lo, fpDiv(rm, diff, FPVal(2.0, Float64())))
+        s.add(fpLT(lo, between), fpLT(between, hi))  # some double fits
+        s.add(Not(And(fpLT(lo, mid), fpLT(mid, hi))))
+    # Bit-blasted: z3's default FP strategy gives up; this takes about 2 min.
+    bitblast = lambda: Then('simplify', 'fpa2bv', 'simplify', 'bit-blast', 'sat').solver()
+    check("T12", "a drop between two songs takes the midpoint whenever any number fits between them (IEEE-754 doubles)",
+          build, timeout_ms=900000, solver=bitblast)
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     t1()
@@ -546,6 +649,8 @@ def main():
     t4c()
     t5b()
     t10b()
+    t11()
+    t12()
     p = OUT.count("proved")
     c = OUT.count("counter")
     print(f"{p} proved, {c} counterexamples")

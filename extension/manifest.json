@@ -12,7 +12,7 @@
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_popup": "popup.html", "default_title": "YT Music Jam" },
   "content_scripts": [
-    { "matches": ["https://music.youtube.com/*"], "js": ["page.js"], "world": "MAIN", "run_at": "document_start" },
-    { "matches": ["https://music.youtube.com/*"], "js": ["content.js"], "run_at": "document_start" }
+    { "matches": ["https://music.youtube.com/*"], "js": ["machine-main.js", "page.js"], "world": "MAIN", "run_at": "document_start" },
+    { "matches": ["https://music.youtube.com/*"], "js": ["machine.js", "bridge.js", "lyrics-scroll.js", "queue-drag.js", "content.js"], "run_at": "document_start" }
   ]
 }

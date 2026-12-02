@@ -7,6 +7,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createCipheriv, createDecipheriv, createHash } from 'node:crypto';
 
+// Every explicit state machine (extension/machine.js) reports to this hook:
+// its table when it is made, each transition, and each refused event.
+export const MACHINE_HOOK = Symbol.for('ytm-jam:machine-hook');
+
 export const ROOT = resolve(dirname(new URL(import.meta.url).pathname), '../..');
 // The extension and relay under test; point these at an old checkout to show
 // a property fails on the code before its fix.

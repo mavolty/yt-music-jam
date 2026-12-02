@@ -3,7 +3,7 @@
 // relay on virtual time. Peers have their own clock skew and network.
 import vm from 'node:vm';
 import { join } from 'node:path';
-import { Sim, EXT, timers, makeDate, fakeCrypto, jsonClone, loadModule } from './core.mjs';
+import { Sim, EXT, timers, makeDate, fakeCrypto, jsonClone, loadModule, loadScript, MACHINE_HOOK } from './core.mjs';
 import { createRelay, socketClass } from './relay.mjs';
 import { createTab, catalog } from './ytm.mjs';
 
@@ -62,15 +62,22 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
   const rand = sim.rand;
   const songs = catalog(rand, nSongs);
   const relayLatency = latency || (() => rand.int(10, 120));
-  const relay = await createRelay(sim, { latency: relayLatency });
-  const world = { sim, rand, songs, relay, peers: [] };
+  // Machine reports from every context: { kind, name, from, event, to, owner, at }.
+  const machineLog = [];
+  // `alive`: a stopped worker runs nothing in Chrome; a report from one means
+  // the simulation let dead code run (the monitor flags it).
+  const machineHook = (owner, alive = () => true) => event => machineLog.push({ ...event, owner, at: sim.now, ...(alive() ? {} : { dead: true }) });
+  const relay = await createRelay(sim, { latency: relayLatency, machineHook: machineHook('relay') });
+  const world = { sim, rand, songs, relay, peers: [], machineLog };
 
   async function startWorker(peer) {
     const t = timers(sim, `bg-${peer.label}`);
     let storageAt = 0;
     const storageDelay = fn => new Promise(resolve => {
       storageAt = Math.max(storageAt, sim.now + rand.int(1, 25));
-      sim.schedule(storageAt, () => resolve(fn()), `storage-${peer.label}`);
+      // A write already issued lands even if the worker stops meanwhile (the
+      // browser does it); the worker's code waiting on it never resumes.
+      sim.schedule(storageAt, () => { const value = fn(); if (!t.dead) resolve(value); }, `storage-${peer.label}`);
     });
     const chrome = {
       storage: { local: storageArea(peer.local, storageDelay), session: storageArea(peer.session, storageDelay) },
@@ -78,7 +85,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
         onConnect: event(), onMessage: event(), onInstalled: event(),
         sendMessage: async () => undefined,
         getURL: p => `chrome-extension://sim/${p}`,
-        reload() {}
+        reload() { peer.reloads.push(sim.now); }
       },
       alarms: { get: async () => ({ name: 'update-check' }), create() {}, onAlarm: event() },
       action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
@@ -97,8 +104,8 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
         .then(respond => {
           if (respond === 'hang') return;
           respond ||= { ok: false, status: 404, json: async () => null, text: async () => '' };
-          sim.after(rand.int(20, 300), () => resolve(respond), `bg-${peer.label}`);
-        }, error => sim.after(rand.int(20, 300), () => reject(error), `bg-${peer.label}`));
+          sim.after(rand.int(20, 300), () => !t.dead && resolve(respond), `bg-${peer.label}`);
+        }, error => sim.after(rand.int(20, 300), () => !t.dead && reject(error), `bg-${peer.label}`));
     });
     const AbortSignal = {
       timeout(ms) {
@@ -122,6 +129,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     });
     context.self = context;
     context.globalThis = context;
+    context[MACHINE_HOOK] = machineHook(`bg-${peer.label}`, () => peer.worker?.context === context);
     peer.worker = { chrome, timers: t, context };
     await loadModule(join(EXT, 'background.js'), context);
   }
@@ -140,46 +148,87 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     peer.workerPorts = [];
   }
 
-  // content.js's bridge, verbatim in behavior.
-  function connectBridge(peer, tab) {
-    if (tab.dead) return;
-    if (!peer.worker) { sim.after(50, () => connectBridge(peer, tab), 'content'); return; }
-    const [content, bg] = portPair(sim, 'ytm-jam');
-    peer.workerPorts.push(bg);
-    peer.bridge = content;
-    sim.after(0, () => { for (const fn of peer.worker?.chrome.runtime.onConnect.fns || []) fn(bg); }, 'port');
-    content.onMessage.addListener(message => {
-      if (tab.dead) return;
-      if (message.type === 'jam') peer.panel.jam = message.jam;
-      else if (message.type === 'chat') { peer.panel.chat = message.messages; peer.panel.live.push(...(message.live || [])); }
-      else if (message.type === 'lyrics') peer.panel.lyrics = message.lyrics;
-      else {
-        if (message.type === 'target') peer.panel.target = message.play || null;
-        tab.toPage(JSON.stringify(message));
+  // Runs the real extension/bridge.js in its own isolated-world vm context per tab.
+  function mountBridge(peer, tab) {
+    const contentTimers = timers(sim, `content-${peer.label}`);
+    const origDispose = tab.dispose;
+    tab.dispose = () => {
+      contentTimers.dispose();
+      origDispose();
+    };
+    const wrapEvent = ev => ({
+      ...ev,
+      addListener: fn => ev.addListener((...args) => { if (!contentTimers.dead) fn(...args); })
+    });
+    const contentChrome = {
+      runtime: {
+        id: 'sim-ext',
+        connect({ name } = {}) {
+          if (!contentChrome.runtime.id) throw new Error('Extension context invalidated.');
+          if (contentTimers.dead) throw new Error('Tab closed');
+          if (!peer.worker) throw new Error('Could not establish connection. Receiving end does not exist.');
+          const [content, bg] = portPair(sim, name || 'ytm-jam');
+          content.onMessage = wrapEvent(content.onMessage);
+          content.onDisconnect = wrapEvent(content.onDisconnect);
+          peer.workerPorts.push(bg);
+          const worker = peer.worker;
+          sim.after(0, () => {
+            if (peer.worker !== worker || bg.dead) return;
+            for (const fn of worker.chrome.runtime.onConnect.fns) fn(bg);
+          }, 'port');
+          return content;
+        }
+      }
+    };
+    const context = vm.createContext({
+      chrome: contentChrome,
+      Date: makeDate(() => sim.now + peer.skew),
+      setTimeout: contentTimers.setTimeout,
+      clearTimeout: contentTimers.clearTimeout,
+      setInterval: contentTimers.setInterval,
+      clearInterval: contentTimers.clearInterval,
+      console: { log() {}, warn() {}, error() {}, debug() {} }
+    });
+    context.globalThis = context;
+    context[MACHINE_HOOK] = machineHook(`content-${peer.label}`, () => !contentTimers.dead);
+    loadScript(join(EXT, 'machine.js'), context);
+    loadScript(join(EXT, 'bridge.js'), context);
+    const bridge = context.ytmJamBridge({
+      name: 'ytm-jam',
+      onPort(p) {
+        if (peer.tab === tab) peer.bridge = p;
+      },
+      onMessage(message) {
+        if (tab.dead) return;
+        if (message.type === 'jam') peer.panel.jam = message.jam;
+        else if (message.type === 'chat') { peer.panel.chat = message.messages; peer.panel.live.push(...(message.live || [])); }
+        else if (message.type === 'lyrics') peer.panel.lyrics = message.lyrics;
+        else {
+          if (message.type === 'target') peer.panel.target = message.play || null;
+          tab.toPage(JSON.stringify(message));
+        }
       }
     });
-    content.onDisconnect.addListener(() => {
-      if (peer.bridge === content) peer.bridge = null;
-      if (!tab.dead) sim.after(200, () => connectBridge(peer, tab), 'content');
-    });
-    content.postMessage({ type: 'hello' });
-    for (const { message, at } of peer.outbox.splice(0)) if (sim.now - at < 10000) post(peer, message);
+    tab.content = { bridge, chrome: contentChrome, context, timers: contentTimers };
+    peer.contentBridge = bridge;
   }
 
-  // content.js's post(): queue what cannot be sent while the worker restarts.
   function post(peer, message) {
-    try {
-      if (peer.bridge) return peer.bridge.postMessage(message), true;
-    } catch {}
-    if (peer.outbox.length < 50) peer.outbox.push({ message, at: sim.now });
-    return false;
+    return peer.contentBridge ? peer.contentBridge.post(message) : false;
   }
 
   function openTab(peer, opts = {}) {
     peer.tab?.dispose();
+    peer.bridge = null;
+    peer.contentBridge = null;
+    // A fresh tab knows nothing until its worker pushes: keep the mirror
+    // from telling the monitors a Jam is open when nobody told this tab.
+    peer.panel.jam = null;
+    peer.panel.target = null;
     const tab = createTab(sim, rand, songs, { ...peer.tabOpts, ...opts }, {
       skew: peer.skew,
-      log: line => peer.log.push(`${sim.now} ${line}`)
+      log: line => peer.log.push(`${sim.now} ${line}`),
+      machineHook: machineHook(`page-${peer.label}`)
     });
     peer.tab = tab;
     tab.onFromPage(event => {
@@ -189,7 +238,7 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
       post(peer, message);
     });
     tab.open(opts.videoId || songs.songs[0].videoId);
-    connectBridge(peer, tab);
+    mountBridge(peer, tab);
     return tab;
   }
 
@@ -201,9 +250,9 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
       tabOpts: tabs[i] || {},
       local: new Map([['relay', 'http://relay.sim']]),
       session: new Map(),
-      worker: null, ws: null, workerPorts: [], bridge: null, tab: null, outbox: [],
+      worker: null, ws: null, workerPorts: [], bridge: null, contentBridge: null, tab: null,
       panel: { jam: null, chat: [], live: [], lyrics: null, target: null, toasts: [] },
-      intents: [], log: [], lastInput: -Infinity, fetches: []
+      intents: [], log: [], lastInput: -Infinity, fetches: [], reloads: []
     };
     world.peers.push(peer);
     await startWorker(peer);
@@ -261,14 +310,33 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
     click(peer, name) { touch(peer); return peer.tab.input.click(name); },
     key(peer, key, opts) { touch(peer); return peer.tab.input.key(key, opts); },
     scrub(peer, value) { touch(peer); return peer.tab.input.scrub(value); },
+    scrubDown(peer, value) { touch(peer); return peer.tab.input.scrubDown(value); },
+    scrubUp(peer, node) { touch(peer); return peer.tab.input.scrubUp(node); },
+    scrubCancel(peer, node) { touch(peer); return peer.tab.input.scrubCancel(node); },
+    scrubChange(peer, node, value) { touch(peer); return peer.tab.input.scrubChange(node, value); },
     pick(peer, videoId) { touch(peer); return peer.tab.input.pick(videoId); },
-    queueMenu(peer, videoId, next) { touch(peer); return peer.tab.input.queueMenu(videoId, next); },
+    queueMenu(peer, videoId, next, how) { touch(peer); return peer.tab.input.queueMenu(videoId, next, how); },
     mediaKey(peer, action, details) { touch(peer); return peer.tab.input.mediaKey(action, details); },
     panelKey(peer, key, on) { touch(peer); return peer.tab.input.panelKey(key, on); },
     panelIntent(peer, intent) { touch(peer); post(peer, { type: 'intent', intent }); },
     chat(peer, text) { touch(peer); post(peer, { type: 'chat', text }); },
     lyricsShift(peer, delta) { touch(peer); post(peer, { type: 'lyrics-shift', videoId: peer.panel.lyrics?.videoId, delta }); },
     // `during(fn, ms)`: run fn ms after the worker stops (a press mid-restart).
+    // The worker stops running (Chrome ended it, or the laptop slept) without
+    // anyone telling the relay: its socket gets no more callbacks and its
+    // ports close, but the network decides what the relay hears. A worker
+    // that only lost its timers would still run socket and port handlers.
+    freezeWorker(peer) {
+      const w = peer.worker;
+      if (!w) return;
+      w.timers.dispose();
+      peer.worker = null;
+      const ws = peer.ws;
+      peer.ws = null;
+      if (ws) { ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; ws.readyState = 3; }
+      for (const port of peer.workerPorts) port.disconnect();
+      peer.workerPorts = [];
+    },
     async restartWorker(peer, downMs = 300, during) {
       await killWorker(peer);
       if (during) sim.after(during.ms, during.fn, 'test');
@@ -279,6 +347,20 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
       touch(peer);
       peer.bridge?.disconnect();
       return openTab(peer, { videoId: peer.tab.model.dataId || undefined, ...opts });
+    },
+    // Opens a second YTM tab while the first port is still connected, so
+    // onConnect replaces `port` before onDisconnect fires.
+    openTab(peer, opts = {}) {
+      touch(peer);
+      return openTab(peer, { videoId: peer.tab?.model.dataId || undefined, ...opts });
+    },
+    closeTab(peer) {
+      peer.tab?.dispose();
+      peer.bridge?.disconnect();
+      peer.bridge = null;
+      peer.contentBridge = null;
+      peer.panel.jam = null;
+      peer.panel.target = null;
     },
     dropNetwork(peer, how = 'clean', clientNotices, serverNotices) {
       const conn = peer.ws?.conn;

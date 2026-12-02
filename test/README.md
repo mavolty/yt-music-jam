@@ -14,9 +14,9 @@ Three layers, each run against the real code:
 
 `test/sim` runs the unmodified `extension/background.js`, `extension/page.js` and `relay/worker.js` on virtual time. Every timer, socket frame and port message is an event on one queue; microtasks drain after each event. A 60 s Jam of 8 people runs in about 140 ms.
 
-- **Peers** (`world.mjs`): each has its own service worker context with fake `chrome` (storage that serializes as JSON, ports, popup messages), its own clock skew, and a tab running `page.js`. The bridge mirrors `content.js`. Workers can be stopped and restarted; tabs reloaded.
-- **Relay** (`relay.mjs`): the real `Room` class on a fake Durable Object. Links are FIFO with random latency. A clean drop closes both ends soon; a silent drop (half-open TCP) loses frames and each end notices only after its own timeout, possibly never. Frames over 64 KB are dropped, as the relay does.
-- **YouTube Music** (`ytm.mjs`): a player that behaves the way it was seen to behave live in this project. `getVideoData` switches before media loads; `video.duration` is NaN until then while `getDuration()` knows the length; some loads stay unstarted (state -1/5, no media) until `playVideo()`; `nextVideo()` with nothing next resets to an unstarted 0:00; the "ended" state lingers; reaching the end on its own triggers YTM's autonav when autoplay is on; Chrome blocks play on a tab until a click; buffering stalls; setting `currentTime` to a non-number throws. Both player bars, keyboard shortcuts, media keys, the progress bar, song clicks and the queue menu are modelled as trusted input; a click page.js does not capture runs YTM's own action. Hidden tabs clamp timers to 1 s unless audible.
+- **Peers** (`world.mjs`): each has its own service worker context with fake `chrome` (storage that serializes as JSON, ports, popup messages), its own clock skew, and a tab running `page.js`. Each tab runs the real `extension/bridge.js` (content.js's port and outbox) in its own isolated-world context. Workers can be stopped and restarted; tabs reloaded.
+- **Relay** (`relay.mjs`): the real `Room` class on a fake Durable Object. Links are FIFO with random latency. A clean drop closes both ends soon; a silent drop (half-open TCP) loses frames and each end notices only after its own timeout, possibly never. Frames over 64 KB are dropped, as the relay does. The relay can be made unreachable: sockets then fail with 1006 without opening. The room's Durable Object has its real lifecycle: one alarm (setAlarm replaces it, deleteAlarm cancels it), storage that survives a rebuilt Room after a deploy or eviction, blockConcurrencyWhile holding events while it rehydrates, and close events delivered even when the server closed first.
+- **YouTube Music** (`ytm.mjs`): a player that behaves the way it was seen to behave live in this project. `getVideoData` switches before media loads; `video.duration` is NaN until then while `getDuration()` knows the length; some loads stay unstarted (state -1/5, no media) until `playVideo()`; `nextVideo()` with nothing next resets to an unstarted 0:00; the "ended" state lingers; reaching the end on its own triggers YTM's autonav when autoplay is on; Chrome blocks play on a tab until a click; buffering stalls; setting `currentTime` to a non-number throws. Both player bars, keyboard shortcuts, media keys, the progress bar, song clicks and the song menu are modelled as trusted input; the song menu opens five ways (a list row's ⋮, which anchors the menu inside the row; a right-click, which anchors it to a floating point; the player page's Up next; a Home shelf card; a right-click on no known row), and YTM's own `/youtubei/v1/next` answers a song's title, failing at a set rate; a click page.js does not capture runs YTM's own action. Hidden tabs clamp timers to 1 s unless audible.
 
 The model is not YouTube Music. Behaviour the live site shows that the model does not (ads, real buffering patterns) is covered only by the live layer.
 
@@ -34,7 +34,10 @@ Checked every 100 ms of virtual time, and at quiescence:
 - **lamport-monotone, version-unique**: versions never go back, and one (v, by) never names two writes.
 - **tombstone-monotone, tombstone-wins**: a removed queue item never comes back.
 - **frame-size**: the relay never drops a frame.
-- **converged**: once left alone, live peers hold the same state, names, chat and presence, and every player follows it.
+- **illegal-transition**: no explicit state machine is sent an event its state does not list.
+- **dead-worker-ran**: a stopped worker runs nothing; the simulation stops its timers, socket, ports, fetches and storage continuations, as Chrome does.
+- **converged**: once left alone, live peers hold the same state (the queue in the same sequence), names, chat and presence, and every player follows it.
+- **queue-titled**: once left alone, every queued song carries its own title and artist, and the panel shows the queue in the state's order.
 
 ## Bugs, as properties
 
@@ -68,6 +71,58 @@ Every bug fixed in this project, and every one this work found, has a property t
 | A rejoin reused (v, by) for a different write; a peer holding the first ignored the second forever (found by the fuzzer, z3 T3) | this work | B24 |
 | Past ~140 queued songs the state frame passed 64 KB and every later change was dropped (found by probing) | this work | B25 |
 | Names merged by arrival order; a rejoin under a new name could disagree (z3 T5) | this work | B29 |
+| Songs added with a right-click showed as "Unknown song" (the menu is anchored to a floating point, not the row) | 2026-12-01 report | B32 (`sim-queue`) |
+| A title lookup that failed was never retried; the same song queued twice untitled was looked up once (found by the explorer) | this work | B32b, B32 |
+| Drag and drop: drops land where dropped for everyone, also after a gap runs out of numbers; concurrent drags agree; a removal beats a drag | new feature | B33, B34, B35 |
+| Queue items from a peer merged unchecked: a non-number place split the Jam, a huge version froze every later change (found in review) | this work | B36 |
+| A guest joining while the host was away re-armed the 12 h TTL over the 30 s host grace, so a Jam whose host left stayed open for 12 h (found in the state machine audit) | this work | B40 (`sim-relay`) |
+| An ended room kept its alarm armed, and a host socket closing after the end re-armed one | this work | B41 |
+| A room stored by the previous relay release must load with its host grace intact after a deploy | this work | B42 |
+| The room's single alarm could drift from what its state implies | this work | B43 |
+| The room kept keys its state did not need (a host-away mark outliving the room) | this work | B44 |
+| "Done" on a live Jam left the socket, heartbeat and stored copy: partners kept a ghost host, and a worker restart resurrected the Jam | this work | B45 (`sim-worker`) |
+| Starting or joining another Jam did not announce the end to the old room; its partners waited out the 30 s host grace | this work | B46 |
+| A popup opened right after a worker restart was answered before the Jam was restored | this work | B47 |
+| A song queued during the 4 s wait for YTM's autoplay was ignored and the Jam stopped with the queue full | this work | B48 |
+| After a natural end (expected position trailing the media), YTM's reset player was kicked and replayed the old song, and Play sent Pause; this was the B22 flake | this work | B49 |
+| Shifting rate-limited lyrics that could not be cached showed "loading" forever | this work | B50 |
+| A tab reloading mid-fetch waited 15 s on the dead tab's lyrics answer | this work | B51 |
+| Concurrent update checks doubled GitHub calls and could overwrite a fresh answer with a failure | this work | B52, B53 |
+| The session machine's first version: an ended Jam vanished from the panel; a retry read as a new "connecting" Jam; and a socket that had been live reconnected with no backoff, dialling an unreachable relay in a hot loop (found in review) | this work | B54, B55, B56 |
+| A blocked tab that left and rejoined the same Jam on the same write never showed the press-play hint again (found by the explorer) | this work | B60 (`sim-page`) |
+| Seeks made while paused or at the start barrier fed the seek-lead learning | this work | B61 |
+| Leaving a Jam left the page's picks and load guard behind: an in-flight pick hijacked the next Jam, and a stale guard held off loading for 6 s | this work | B62, B63 |
+| A song the page had just reported held off a newer write for 2 s (the Host's autonav while the queue had a song) | this work | B64 |
+| Play pressed before YTM mounted its video element paused the whole Jam | this work | B65 |
+| pointercancel, or the Jam ending mid-drag, left the progress bar "dragging" forever; a first drag's timer cut a second drag short | this work | B66, B67 |
+| Leaving the start barrier early left the MessageChannel spinning until the old start instant | this work | B68 |
+| Leaving a Jam did not clear the page's target, so the player bar stayed captured | this work | B69 |
+| The follow machine's first version sent Pause only from its playing phases: a press while the song was still starting did nothing although the button showed Pause (found in review) | this work | B70 |
+| A sender's chat messages could swap places when the clock estimate stepped back between them (found by fast-check, pinned as an example) | this work | B16 |
+| A knock past the 12 h TTL wrote the tombstone without telling the connected peers, and frames kept flowing (found in review) | this work | B75 (`sim-review`) |
+| A host reconnecting to a full room while away moved the room to active before the refusal; its alarm then re-armed the 12 h TTL for a hostless room | this work | B76 |
+| A host end frame while the host was away was refused by the machine but still ran end() without a tombstone | this work | B77 |
+| The room wrote alarm storage for rooms that do not exist and rewrote unchanged alarms on every wake | this work | B78 |
+| A replaced socket still closing counted as a peer: presence, forwarding, the full check and the host-away check | this work | B79 |
+| One socket throwing in end() left the rest unended | this work | B80 |
+| The popup opened mid-join (or a double-clicked Start) got no code and threw | this work | B81 |
+| Play, Pause or Seek refetched lyrics that could not be cached and dropped the panel back to loading | this work | B82 |
+| Lyrics were looked up with no tab connected and a match without the song's length was cached for good | this work | B83 |
+| A second YouTube Music tab stalled the lyrics fetch for 15 s | this work | B84 |
+| A frame sealed while the Jam was left went to the next socket, or threw | this work | B85 |
+| A worker restart forgot the sender's last chat stamp, so order could break again | this work | B86 |
+| A silent reconnect kept the old partners, and the panel never said "Reconnecting…" | this work | B87 |
+| A storage failure during an update check left the popup without an answer; the update's reload raced the restore | this work | B88 |
+| Play or Pause while a new song loaded sent the old song's position | this work | B89 |
+| The OS media keys still sent the old song's position while a new song loaded (found in review) | this work | B71 (`sim-page`) |
+| A message re-queued during a failed port flush got a fresh timestamp, so the 10 s outbox limit never expired it | this work | B90 (`content`) |
+| `chrome.runtime.connect` or the hello throwing (a restarted or reloaded extension) threw uncaught and broke the reconnect loop | this work | B91 |
+| At the 50-message outbox cap the newest press was dropped instead of the oldest | this work | B92 |
+| A stale port's late disconnect cleared the live port | this work | B93 |
+| Returning to the Lyrics tab scrolled twice, and the scroll loop lived outside the scroll state | this work | B94, B95 |
+| The update page's copy diverged from whether the folder must be picked again, and clicks outside ready/failed were not guarded | this work | B96, B97 |
+| `forgetFolder()` resolved before its IndexedDB transaction committed | this work | B98 |
+| The queue drag's transitions (threshold, pointer ownership, cancel) | new feature | B99 |
 | Chat history to late joiners, newest 200, invalid messages | chat review | B16 (`sim-chat-lyrics`) |
 | Lyrics "loading" forever, 429 cached, timeouts | lyrics review | B18 |
 | Indonesian tags, `(official) ft` emptied, LRC stamp overflow (found by fast-check) | lyrics review, this work | `lyrics.test.mjs` |
@@ -78,12 +133,14 @@ Every bug fixed in this project, and every one this work found, has a property t
 A property that also passes on the buggy code proves nothing, so each was run against the bug:
 
 - **Old commits** (`JAM_EXT=<old checkout>/extension npm test`): on `9f1b003` (before this work) B11, B14 and B19-B31 fail; on `2ee3a4e` (before the miniplayer fix) B01, B02, B06 fail; on `7958433` B06 fails. Fixes made before the current design (`a12a892`) cannot run in this harness.
-- **Mutants** (`node --experimental-vm-modules test/sim/mutants.mjs`): copies of today's code with one fix reverted, for fixes that never had a buggy commit (made during review) and for the rest. All 23 are killed (`mutants.mjs` counts a kill only when the named property fails). Several survived at first, and each led to a stronger property: B19 (the repeated "ended" masked a missing stop timer), B14 (the press came after the restarted worker had caught up; acting at once then found a real bug, presses lost during a worker restart), B08 (no concurrent traffic to deliver a stale frame), B22 (the model never kept YTM's "ended" state; it now does either, as seen live), B11 and B27 (their windows are narrow; the properties now aim at them: a first click landing before the second, and YTM moving the player right after a catch-up seek).
+- **Mutants** (`node --experimental-vm-modules test/sim/mutants.mjs`): copies of today's code with one fix reverted, for fixes that never had a buggy commit (made during review) and for the rest. All 101 are killed (`mutants.mjs` counts a kill only when the named property fails). Several survived at first, and each led to a stronger property: B19 (the repeated "ended" masked a missing stop timer), B14 (the press came after the restarted worker had caught up; acting at once then found a real bug, presses lost during a worker restart), B08 (no concurrent traffic to deliver a stale frame), B22 (the model never kept YTM's "ended" state; it now does either, as seen live), B11 and B27 (their windows are narrow; the properties now aim at them: a first click landing before the second, and YTM moving the player right after a catch-up seek).
 
 `sim-fuzz.test.mjs` is the model-based property over all of it: random Jams of 2-6 people with random networks, browsers and actions, every invariant above.
 
 ## Proofs (`test/formal/prove.py`)
 
 Proved: the play register merge is a semilattice (any delivery order and duplicates give the same result); the queue merge is too, tombstones are permanent, and merging a state in pieces equals merging it whole (bounded, 3 ids); one writer's versions strictly increase, so (v, writer) is unique; the per-person name register is a semilattice and a later name wins; `clampShift` stays in range and is idempotent over all doubles; the clock offset error is at most rtt/2 and two peers start within (rttA + rttB)/2; `seekBy` stays inside the song; a write made after merging another always wins; an honest chat message is kept by everyone for a Jam's 12 h.
+
+The queue's per-item registers (place last-writer-wins, title only growing, tombstones) merge as a semilattice, a removed song never returns and a title is never lost, a later drag always wins, and merging a state in its gone and items pieces equals merging it whole (T11, bounded); in IEEE-754 doubles the drop midpoint lands strictly between its neighbours whenever any number fits there, so the queue renumbers only when a gap is truly used up (T12, bit-blasted).
 
 Counterexamples kept as documentation: T3 and T5 are the designs before their fixes; T4b shows the queue needs one value per id (ids are random UUIDs); T10 shows the chat window edge, unreachable for honest messages by T10b.
