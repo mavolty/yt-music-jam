@@ -110,6 +110,7 @@ const M = [
   { name: 'B100 a report given up on after 2 s', file: 'page.js', from: '  const REPORT_WAIT = 12000;', to: '  const REPORT_WAIT = 2000;', test: 'B100', files: ['sim-song-end'] },
   { name: 'B101 Next even when the song ran out by itself', file: 'page.js', from: '        if (!moved && !video()?.ended) player()?.nextVideo?.();', to: '        if (!moved) player()?.nextVideo?.();', test: 'B101', files: ['sim-song-end'] },
   { name: 'B102 Next from a song YTM already left', file: 'page.js', from: '        const moved = message.from && currentId() !== message.from;', to: '        const moved = false;', test: 'B102', files: ['sim-song-end'] },
+  { name: 'B102 a late end report pops the queue again', file: 'background.js', from: "      if (session.role !== 'host' || stale(intent, play)) break;", to: "      if (session.role !== 'host') break;", test: 'B102', files: ['sim-song-end'] },
   { name: 'B102 a late autoplay report pops the queue again', file: 'background.js', from: '      if (intent.auto && stale(intent, play)) break;', to: '', test: 'B102', files: ['sim-song-end'] },
   { name: 'B99 queue-drag commits move even when cancelled', file: 'queue-drag.js', from: "      const committed = wasDragging && !cancelled && d.before !== undefined && Boolean(canMove?.());", to: "      const committed = wasDragging && d.before !== undefined && Boolean(canMove?.());", test: 'B99', files: ['content'] }
 ];

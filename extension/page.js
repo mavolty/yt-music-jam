@@ -96,8 +96,9 @@
   const active = () => Boolean(target?.videoId);
   // A write is named by (v, by): two peers can write the same v at once.
   const writeKey = play => `${play.v}|${play.by}|${play.videoId}`;
-  // The write an autoplay report reacts to, so the session can drop one that
-  // arrives after the Jam has moved on (the worker read the song's end first).
+  // The write an end or autoplay report reacts to, so the session can drop
+  // one that arrives after the Jam has moved on (a worker reading a held end,
+  // its retry and YTM's autoplay all at once once it wakes).
   const writeOf = play => ({ v: play.v, by: play.by });
   const inPath = (event, selector) => event.composedPath().some(node => node instanceof Element && node.matches(selector));
   const findInPath = (event, selector) => event.composedPath().find(node => node instanceof Element && node.matches(selector));
@@ -178,7 +179,7 @@
     if (v && !v.paused) rawPause();
     follow.go('hold', { key: writeKey(target), endedAt: Date.now() });
     log('ended', id, expectedPos().toFixed(2), dur);
-    intent({ kind: 'ended' });
+    intent({ kind: 'ended', of: writeOf(target) });
   }
 
   // Ask YTM to play. If it stays paused for seconds, Chrome likely blocked
@@ -518,7 +519,7 @@
           // Still held here: the session's answer was lost (its worker restarted,
           // or the port was down). Ask again; the session will not step twice.
           follow.go('retry', { key, endedAt: Date.now() });
-          intent({ kind: 'ended', again: true });
+          intent({ kind: 'ended', again: true, of: writeOf(target) });
         }
         return;
     }

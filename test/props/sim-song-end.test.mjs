@@ -72,8 +72,8 @@ test('B101 a song that runs to its end by itself is followed by the next song, n
 
 // The user's report itself: both at once. The Host's song runs to its end
 // while its worker is down; YouTube Music's autoplay moves on meanwhile, and
-// the page reports both the end and the autoplay. Once the worker answers
-// them, the Jam moves on once: to YouTube Music's next song, or with songs
+// the page reports both the end and the autoplay (and, past 6 s, the end
+// again). Once the worker answers them, the Jam moves on once: to YouTube Music's next song, or with songs
 // queued in the Jam, to the first of them (the autoplay report, read after
 // the end already popped it, must not pop another).
 test('B102 a song that ends while the Host worker is down moves on once', async () => {
@@ -102,5 +102,5 @@ test('B102 a song that ends while the Host worker is down moves on once', async 
         assert.deepEqual(heard, [want], `the Host heard ${heard.join(' -> ')} after ${old} ended`);
       }
       assert.deepEqual(j.errors(), []);
-    }), { numRuns: RUNS });
+    }), { numRuns: RUNS, examples: [[1, 1, 450, 5401, 2]] }); // found in review: the end, its 6 s retry and the autoplay all held, two songs popped
 });

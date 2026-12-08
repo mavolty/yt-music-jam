@@ -351,9 +351,9 @@ function stepBack(play) {
   playNow(trail.at(-1), { trail: trail.slice(0, -1), from: undefined });
 }
 
-// YTM's autoplay, reported against the write the page was following, is moot
-// once the Jam has moved on: a worker that wakes to the song's end and then to
-// the autoplay report must not step the Jam twice.
+// A song's end or YTM's autoplay, reported against the write the page was
+// following, is moot once the Jam has moved on: a worker that wakes to the
+// end, the page's retry of it and the autoplay report must step the Jam once.
 const stale = (intent, play) => Boolean(intent.of && (intent.of.v !== play?.v || intent.of.by !== play?.by));
 
 function handleIntent(intent) {
@@ -398,7 +398,7 @@ function handleIntent(intent) {
       break;
     }
     case 'ended': {
-      if (session.role !== 'host') break;
+      if (session.role !== 'host' || stale(intent, play)) break;
       if (popHead()) break;
       const key = writeKey(play);
       // The page repeating itself for the same write (a tab reloaded
