@@ -58,12 +58,15 @@ Every command prints JSON. `--who A|B` picks the profile. A is the Host by conve
 | ▶ / ✕ on a queued song in the panel | `$J queue-act --who B --index 0 --action play\|remove` |
 | Song menu on any row of the page (⋮ or right-click) | `$J menu-add --who B --selector "ytmusic-player-queue-item" --nth 3 [--right true] [--next true]` |
 | Drag a queued row (or Alt+↑/↓) | `$J queue-drag --who A --from 2 --to 0\|end [--keys true]` |
+| Real click on any element (e.g. a row of YTM's own queue) | `$J tap --who A --selector "ytmusic-player-queue-item >> nth=2 >> .left-items"` |
+| Fault: the extension's service worker busy | `$J stall-worker --who A --ms 7000` |
+| Fault: the page's main thread busy (now, or near the song's end) | `$J block-page --who A --ms 1200 [--before 0.6]` |
 | Position difference A vs B | `$J drift --samples 20` |
 | Popup status / leave / end | `$J status --who B`, `$J leave --who A` |
 | Read-only page check | `$J eval --who B --js "document.querySelector('video').currentTime"` |
 | Cut / restore one profile's network | `$J offline --who B --on true\|false` |
 
-`click`, `seek`, `key`, `queue-add`, `queue-act`, `chat-send` and `pick` are real trusted mouse and keyboard input, the same path a user takes. `eval` is for reading state; never use it to call the extension's internals or YouTube's player API to cause the behavior you are proving (the only exception is starting playback on A before a Jam, which stands in for the user pressing play).
+`click`, `seek`, `key`, `queue-add`, `queue-act`, `chat-send` and `pick` are real trusted mouse and keyboard input, the same path a user takes. `stall-worker` and `block-page` are fault injection (a slow worker, a busy laptop), not user input. `eval` is for reading state; never use it to call the extension's internals or YouTube's player API to cause the behavior you are proving (the only exception is starting playback on A before a Jam, which stands in for the user pressing play).
 
 Only one song (`dQw4w9WgXcQ`) reliably streams on datacenter IPs; others may stall at YouTube's bot check. Prove timing on that song; for other songs prove that both sides land on and stay on the same `videoId`.
 

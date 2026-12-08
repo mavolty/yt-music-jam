@@ -210,8 +210,10 @@ test('M1c the page follow and scrub machines are driven through their narrow win
     guest.tab.setOpt('navDelay', [40, 40]);
     j.world.pick(guest, j.world.songs.songs[5].videoId);
     await j.world.run(400); // triggers loading --report-->
-    // reporting --report--> and reporting --expired--> (while worker is down)
-    await j.world.restartWorker(guest, 3000, {
+    // reporting --report--> and reporting --expired-->: the worker stays down
+    // past the bridge's 10 s outbox, so the reports are lost and the page
+    // gives up on them (REPORT_WAIT) and goes back to the Jam's song.
+    await j.world.restartWorker(guest, 13000, {
       ms: 50,
       fn: () => {
         j.world.pick(guest, j.world.songs.songs[6].videoId);

@@ -48,6 +48,8 @@ export function catalog(rand, n = 12) {
 //   per second of playback), hidden (background tab: timers clamp to 1 s),
 //   navDelay/loadDelay [min,max] ms, apiFail (chance YTM's own API call fails),
 //   apiFailFirst (the first that many API calls for each song fail).
+// tab.block(ms) keeps the page's main thread busy: neither the extension nor
+// YouTube Music runs any timer until it is free, while the media plays on.
 export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log, machineHook }) {
   const o = {
     variant: 'classic', autoplayOn: true, strictAutoplay: false, cueChance: 0, stallRate: 0, apiFail: 0, apiFailFirst: 0,
@@ -61,8 +63,9 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
   // audible (playing, or played in the last few seconds).
   let lastAudible = -Infinity;
   const audible = () => { if (flowing()) lastAudible = now(); return now() - lastAudible < 3000; };
-  const pageTimers = timers(sim, 'page', { minInterval: () => (o.hidden && !audible() ? 1000 : 0) });
-  const ytmTimers = timers(sim, 'ytm'); // YouTube Music's own work and media time
+  let busyUntil = 0;
+  const pageTimers = timers(sim, 'page', { minInterval: () => (o.hidden && !audible() ? 1000 : 0), busyUntil: () => busyUntil });
+  const ytmTimers = timers(sim, 'ytm', { busyUntil: () => busyUntil }); // YouTube Music's own work and media time
   const delay = ([lo, hi]) => rand.int(lo, hi);
   const calls = []; // native player calls made by the extension: { at, call }
   let activated = false; // Chrome's sticky user activation
@@ -82,6 +85,8 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     stallUntil: 0,
     duration: NaN, // the media element's; NaN until media loads
     navToken: 0,
+    cursor: null, // the song YTM's own queue is on; its next is what Next and autoplay play
+    endMark: 0, // set while YTM's autoplay is on its way after a natural end
     endTimer: 0,
     stallTimer: 0,
     history: []
@@ -113,14 +118,23 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     }, Math.max(0, ms) + 1);
   }
   // The media reached its end by itself (the extension did not hold it).
+  // Seen live: once it has, YTM's autoplay moves its queue on within 0.6 s,
+  // even if the page pauses the ended song meanwhile, and a nextVideo() call
+  // in that window moves it on once more (a song is skipped).
   function reached() {
     reanchor();
     p.time = p.duration;
     p.paused = true;
     p.state = 0;
     log?.('ytm ended natively', p.dataId);
-    if (o.autoplayOn) ytmTimers.setTimeout(() => p.state === 0 && navigate(songs.next(p.dataId), 0, 'autonav'), rand.int(200, 1200));
+    if (!o.autoplayOn) return;
+    const mark = ++p.endMark;
+    ytmTimers.setTimeout(() => {
+      if (p.endMark !== mark) return;
+      navigate(songs.next(p.cursor || p.dataId), 0, 'autonav');
+    }, rand.int(0, 600));
   }
+  const atMediaEnd = () => flowing() && Number.isFinite(p.duration) && current() >= p.duration - 1e-6;
   function maybeStall() {
     ytmTimers.clearTimeout(p.stallTimer);
     if (!o.stallRate) return;
@@ -150,6 +164,10 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
   // A navigation: YTM's own (autonav, user click) or the extension's yt-navigate.
   function navigate(videoId, start = 0, cause = 'nav') {
     if (!songs.get(videoId)) return;
+    // A load from the person or the extension replaces YTM's pending
+    // autoplay; its own steps (Next, autoplay) only move the queue on.
+    if (cause !== 'next' && cause !== 'autonav') p.endMark++;
+    p.cursor = videoId;
     const token = ++p.navToken;
     ytmTimers.clearTimeout(p.endTimer);
     ytmTimers.setTimeout(() => {
@@ -189,7 +207,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
       calls.push({ at: sim.now, call: 'playVideo' });
       if (!p.dataId) return;
       if (o.strictAutoplay && !activated) return; // NotAllowedError, swallowed by YTM
-      if (p.state === 0) { p.time = 0; p.anchor = now(); }
+      if (p.state === 0) { p.time = 0; p.anchor = now(); p.endMark++; }
       if (p.readyState < 2) {
         const token = p.navToken;
         p.paused = false;
@@ -203,6 +221,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     pauseVideo() {
       calls.push({ at: sim.now, call: 'pauseVideo' });
       if (p.readyState < 2 && (p.state === -1 || p.state === 5)) return;
+      if (atMediaEnd()) return reached(); // it ended before the pause landed
       reanchor();
       p.paused = true;
       ytmTimers.clearTimeout(p.endTimer);
@@ -210,7 +229,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     },
     nextVideo() {
       calls.push({ at: sim.now, call: 'nextVideo' });
-      if (o.autoplayOn) return navigate(songs.next(p.dataId), 0, 'next');
+      if (o.autoplayOn) return navigate(songs.next(p.cursor || p.dataId), 0, 'next');
       // Nothing next. Seen live both ways: a reset to an unstarted 0:00, and
       // the "ended" state still there afterwards.
       if (p.state === 0 && (o.nothingNext === 'stay' || (o.nothingNext !== 'reset' && rand.chance(0.5)))) return;
@@ -248,6 +267,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     reanchor();
     if (p.readyState < 2) { p.time = Math.max(0, t); return; }
     p.time = Math.min(Math.max(0, t), p.duration);
+    if (p.time < p.duration) p.endMark++; // back into the song: autoplay is off its way
     p.seekingUntil = now() + delay(o.seekDelay);
     ytmTimers.setTimeout(() => { reanchor(); armEnd(); }, p.seekingUntil - now() + 1);
     if (p.time >= p.duration) reached();
@@ -303,6 +323,7 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     paused: { get: () => p.paused },
     readyState: { get: () => p.readyState },
     duration: { get: () => p.duration },
+    ended: { get: () => Number.isFinite(p.duration) && (p.state === 0 || current() >= p.duration - 1e-6) },
     seeking: { get: () => now() < p.seekingUntil },
     playbackRate: {
       get: () => p.rate,
@@ -547,9 +568,11 @@ export function createTab(sim, rand, songs, opts, { skew = 0, onIntentEvent, log
     setVideoMounted(mounted) { videoMounted = Boolean(mounted); },
     current,
     setOpt(key, value) { o[key] = value; },
+    block(ms) { busyUntil = Math.max(busyUntil, sim.now + ms); },
     // Open the page on a song (a reload lands unstarted, as seen live).
     open(videoId) {
       p.dataId = videoId;
+      p.cursor = videoId;
       p.state = -1;
       p.readyState = 0;
       p.time = 0;
