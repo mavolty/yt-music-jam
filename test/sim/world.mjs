@@ -207,6 +207,17 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
           if (message.type === 'target') peer.panel.target = message.play || null;
           tab.toPage(JSON.stringify(message));
         }
+      },
+      // content.js's standDown(): the page leaves the Jam, the panel closes.
+      onInvalidate() {
+        sim.after(0, () => {
+          if (tab.dead) return;
+          peer.panel.jam = null;
+          peer.panel.target = null;
+          peer.panel.chat = [];
+          peer.panel.lyrics = null;
+          tab.toPage(JSON.stringify({ type: 'target', play: null }));
+        }, 'content');
       }
     });
     tab.content = { bridge, chrome: contentChrome, context, timers: contentTimers };
@@ -345,6 +356,13 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
       if (during) sim.after(during.ms, during.fn, 'test');
       sim.after(downMs, () => startWorker(peer).catch(e => sim.fail(`bg-${peer.label}`, e)), 'chrome');
       await sim.run(downMs + 50);
+    },
+    // The extension reloaded or updated under the open tab (chrome://extensions,
+    // an update): its content scripts lose the runtime and Chrome closes their
+    // ports. No new worker comes back here; the test starts one if it needs it.
+    reloadExtension(peer) {
+      peer.tab.content.chrome.runtime.id = undefined;
+      world.freezeWorker(peer);
     },
     reloadTab(peer, opts) {
       touch(peer);

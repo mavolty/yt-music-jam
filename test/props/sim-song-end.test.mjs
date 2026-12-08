@@ -104,3 +104,36 @@ test('B102 a song that ends while the Host worker is down moves on once', async 
       assert.deepEqual(j.errors(), []);
     }), { numRuns: RUNS, examples: [[1, 1, 450, 5401, 2]] }); // found in review: the end, its 6 s retry and the autoplay all held, two songs popped
 });
+
+// Seen live: after the extension was reloaded (chrome://extensions) under an
+// open YouTube Music tab, the old page script still thought it was in the Jam.
+// Its buttons and keys went to a content script cut off from the extension,
+// so nothing happened, and at the end of the song it held the player paused,
+// waiting for an answer that never came. Cut off, the tab must be plain
+// YouTube Music again until it is reloaded.
+test('B103 a tab cut off by an extension reload is plain YouTube Music again', async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 1e9 }), fc.integer({ min: 1, max: 2 }), fc.nat(1),
+    fc.constantFrom('click', 'key', 'mediaKey'),
+    async (seed, peers, which, how) => {
+      const j = await jam({ seed, peers, tabs: Array.from({ length: peers }, () => quiet) });
+      const p = j.peers[which % peers];
+      const old = j.play(p).videoId;
+      j.world.reloadExtension(p);
+      await j.world.run(500);
+      const press = { click: () => j.world.click(p, 'next'), key: () => j.world.key(p, 'j'), mediaKey: () => j.world.mediaKey(p, 'nexttrack') }[how];
+      press();
+      await j.world.run(3000);
+      const second = j.world.songs.next(old);
+      assert.equal(j.world.player(p).videoId, second, `${how} Next moved ${old} -> ${j.world.player(p).videoId}`);
+      assert.equal(j.world.player(p).paused, false, 'and plays it');
+      // The song runs to its end: YouTube Music's autoplay moves on by itself.
+      j.world.scrub(p, j.song(second).duration - 2);
+      await j.world.run(6000);
+      const player = j.world.player(p);
+      assert.equal(player.videoId, j.world.songs.next(second), `the end of ${second} moved to ${player.videoId}`);
+      assert.equal(player.paused, false, 'playing, not held at the end');
+      assert.equal(player.rate, 1, 'no sync nudges');
+      assert.deepEqual(j.errors(), []);
+    }), { numRuns: RUNS });
+});

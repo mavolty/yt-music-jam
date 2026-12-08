@@ -332,6 +332,13 @@ async function daemon() {
       profiles[who].worker.evaluate(n => { const end = Date.now() + n; while (Date.now() < end); }, Number(ms)).catch(() => {});
       return { stalled: who, ms: Number(ms) };
     },
+    // The extension reloads under the open tabs (chrome://extensions Reload,
+    // an update). The old worker handle is gone afterwards; `down` and `up`
+    // start clean.
+    async reloadExtension({ who }) {
+      await profiles[who].worker.evaluate(() => chrome.runtime.reload()).catch(() => {});
+      return { reloaded: who };
+    },
     // Fault injection: the page's main thread busy for ms (a slow laptop), now
     // or once the song is within `before` seconds of its end. Media plays on.
     async blockPage({ who, ms = 1000, before }) {
@@ -598,6 +605,7 @@ const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest
   queue-drag --who A|B --from 2 --to 0|end [--keys true]   drag a queued row onto another (or Alt+Up/Down)
   tap --who A|B --selector CSS [--nth 0]   real click on any element (Playwright selector syntax)
   stall-worker --who A|B --ms 3000          keep the extension's service worker busy (fault injection)
+  reload-extension --who A|B              reload the extension under the open tab (like chrome://extensions Reload)
   block-page --who A|B --ms 1000 [--before 0.6]   keep the page's main thread busy, now or that many seconds before the song's end
   panel-key --who A|B --target input|send|tab-queue|tab-chat|tab-lyrics --key " "   real key press on a panel element
   shot --who A|B --name label [--popup true]   screenshot into the evidence dir
