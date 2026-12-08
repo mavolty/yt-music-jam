@@ -24,9 +24,25 @@ const bridge = globalThis.ytmJamBridge({
     else if (message.type === 'chat') onChat(message.messages, message.live);
     else if (message.type === 'lyrics') onLyrics(message.lyrics);
     else toPage(message);
-  }
+  },
+  // Later: the bridge can give up while it is still being made, before the
+  // panel below exists.
+  onInvalidate: () => queueMicrotask(standDown)
 });
 const post = message => bridge.post(message);
+
+// The extension was reloaded or updated under this tab: nothing reaches the
+// Jam from here any more, and Chrome does not bring the new scripts into an
+// open tab. Hand YouTube Music back to the person (page.js leaves the Jam, so
+// its buttons, keys and the end of a song work as without the extension) and
+// say how to get back in.
+function standDown() {
+  toPage({ type: 'target', play: null });
+  render(null);
+  pill.hidden = true;
+  wrap.hidden = false;
+  toast('YT Music Jam was reloaded. Reload this tab to rejoin your Jam.', 20000);
+}
 
 document.addEventListener(FROM_PAGE, event => {
   const message = JSON.parse(event.detail);
@@ -52,7 +68,7 @@ shadow.innerHTML = `
     font: 14px/1.4 Roboto, "YouTube Sans", system-ui, sans-serif; color: var(--text);
     display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
   }
-  .wrap[hidden] { display: none; }
+  .wrap[hidden], .pill[hidden] { display: none; }
   .pill {
     display: flex; align-items: center; gap: 10px; padding: 8px 14px 8px 8px;
     background: var(--ink); border: 1px solid var(--line); border-radius: 999px;

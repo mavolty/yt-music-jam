@@ -20,9 +20,17 @@
     return !chrome.runtime?.id || /context invalidated/i.test(error?.message || '');
   }
 
-  function createBridge({ name = 'ytm-jam', onMessage, onPort } = {}) {
+  function createBridge({ name = 'ytm-jam', onMessage, onPort, onInvalidate } = {}) {
     const outbox = []; // { message, at }
     const state = machine('bridge', 'waiting', TABLE, { timer: 0, attempt: 0 });
+
+    // The extension was reloaded, updated or removed: this content script is
+    // cut off for good (Chrome never reconnects it), so say so once.
+    function invalidate() {
+      outbox.length = 0;
+      state.go('invalidate');
+      onInvalidate?.();
+    }
 
     function prune(now) {
       while (outbox.length && now - outbox[0].at >= OUTBOX_MAX_AGE) outbox.shift();
@@ -53,8 +61,7 @@
       try { port.disconnect?.(); } catch {}
       onPort?.(null);
       if (isInvalidated(error)) {
-        outbox.length = 0;
-        state.go('invalidate');
+        invalidate();
         return;
       }
       scheduleRetry('drop', nextAttempt);
@@ -82,8 +89,7 @@
       if (!state.is('waiting')) return;
       if (state.data.timer) clearTimeout(state.data.timer);
       if (!chrome.runtime?.id) {
-        outbox.length = 0;
-        state.go('invalidate');
+        invalidate();
         return;
       }
       const attempt = state.data.attempt || 0;
@@ -92,8 +98,7 @@
         port = chrome.runtime.connect({ name });
       } catch (error) {
         if (isInvalidated(error)) {
-          outbox.length = 0;
-          state.go('invalidate');
+          invalidate();
         } else {
           scheduleRetry('fail', attempt + 1);
         }
