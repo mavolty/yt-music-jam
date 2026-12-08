@@ -39,7 +39,9 @@ const post = message => bridge.post(message);
 function standDown() {
   toPage({ type: 'target', play: null });
   render(null);
+  card.hidden = true; // an open panel's buttons would do nothing now
   pill.hidden = true;
+  pill.setAttribute('aria-expanded', 'false');
   wrap.hidden = false;
   toast('YT Music Jam was reloaded. Reload this tab to rejoin your Jam.', 20000);
 }

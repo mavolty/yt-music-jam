@@ -214,6 +214,8 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
           if (tab.dead) return;
           peer.panel.jam = null;
           peer.panel.target = null;
+          peer.panel.chat = [];
+          peer.panel.lyrics = null;
           tab.toPage(JSON.stringify({ type: 'target', play: null }));
         }, 'content');
       }

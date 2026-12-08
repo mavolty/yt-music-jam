@@ -27,6 +27,7 @@
     // The extension was reloaded, updated or removed: this content script is
     // cut off for good (Chrome never reconnects it), so say so once.
     function invalidate() {
+      if (state.is('invalidated')) return;
       outbox.length = 0;
       state.go('invalidate');
       onInvalidate?.();
