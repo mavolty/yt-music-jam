@@ -139,34 +139,54 @@ const less = (a, b) => a.time < b.time || (a.time === b.time && a.seq < b.seq);
 
 // Timers for one execution context (a page, a service worker). dispose()
 // kills all of them at once, as when Chrome stops a worker or reloads a tab.
-export function timers(sim, owner, { minInterval = () => 0 } = {}) {
+export function timers(sim, owner, { minInterval = () => 0, busyUntil = () => 0 } = {}) {
   const live = new Set();
+  const moved = new Map(); // a timeout's id -> the id it runs under now
   let dead = false;
-  const wrap = fn => () => {
-    if (dead) return;
-    fn();
-  };
+  // A busy main thread runs nothing until it is free; whatever fell due in
+  // the meantime then runs in the order it fell due.
+  const blocked = () => (busyUntil() > sim.now ? busyUntil() - sim.now : 0);
   const api = {
     setTimeout(fn, ms = 0, ...args) {
       if (dead || typeof fn !== 'function') return 0;
-      const id = sim.after(Math.max(ms, minInterval(ms, false)), wrap(() => {
-        live.delete(id);
+      let current = 0;
+      const run = () => {
+        if (dead) return;
+        live.delete(current);
+        const wait = blocked();
+        if (wait) {
+          current = sim.after(wait, run, owner);
+          live.add(current);
+          moved.set(id, current);
+          return;
+        }
+        moved.delete(id);
         fn(...args);
-      }), owner);
+      };
+      const id = current = sim.after(Math.max(ms, minInterval(ms, false)), run, owner);
       live.add(id);
       return id;
     },
     clearTimeout(id) {
-      if (live.delete(id)) sim.cancel(id);
+      const current = moved.get(id) ?? id;
+      moved.delete(id);
+      if (live.delete(current)) sim.cancel(current);
     },
     setInterval(fn, ms = 0, ...args) {
       if (dead || typeof fn !== 'function') return 0;
       const handle = { id: 0 };
+      const fire = () => {
+        if (dead) return;
+        const wait = blocked();
+        if (wait) {
+          handle.id = sim.after(wait, fire, owner);
+          return;
+        }
+        tick();
+        fn(...args);
+      };
       const tick = () => {
-        handle.id = sim.after(Math.max(ms, 1, minInterval(ms, true)), wrap(() => {
-          tick();
-          fn(...args);
-        }), owner);
+        handle.id = sim.after(Math.max(ms, 1, minInterval(ms, true)), fire, owner);
       };
       tick();
       const key = -(++sim.seq);

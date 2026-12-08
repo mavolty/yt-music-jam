@@ -307,6 +307,9 @@ export async function createWorld({ seed = 1, peers = 2, latency, skews, tabs = 
       await sim.until(() => reply, 5000);
       return reply;
     },
+    // The page's main thread is busy for ms (a slow laptop, a heavy page):
+    // the extension and YouTube Music run nothing meanwhile; media plays on.
+    blockMain(peer, ms) { peer.tab.block(ms); },
     click(peer, name) { touch(peer); return peer.tab.input.click(name); },
     key(peer, key, opts) { touch(peer); return peer.tab.input.key(key, opts); },
     scrub(peer, value) { touch(peer); return peer.tab.input.scrub(value); },

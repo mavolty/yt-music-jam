@@ -326,6 +326,30 @@ async function daemon() {
     async leave({ who }) { const page = await popup(profiles[who]); await page.click('#leave'); await sleep(500); return popupStatus(profiles[who]); },
     status: ({ who }) => popupStatus(profiles[who]),
     click: ({ who, control: name }) => control(profiles[who], name),
+    // Fault injection: the extension's service worker busy (as if waking or
+    // stuck) for ms; messages to it wait. Returns at once.
+    stallWorker({ who, ms = 3000 }) {
+      profiles[who].worker.evaluate(n => { const end = Date.now() + n; while (Date.now() < end); }, Number(ms)).catch(() => {});
+      return { stalled: who, ms: Number(ms) };
+    },
+    // Fault injection: the page's main thread busy for ms (a slow laptop), now
+    // or once the song is within `before` seconds of its end. Media plays on.
+    async blockPage({ who, ms = 1000, before }) {
+      await profiles[who].page.evaluate(([n, b]) => {
+        const block = () => { const end = Date.now() + n; while (Date.now() < end); };
+        if (b === undefined) return void setTimeout(block, 0);
+        const watch = setInterval(() => {
+          const v = document.querySelector('video');
+          if (v && v.duration - v.currentTime < b) { clearInterval(watch); block(); }
+        }, 20);
+      }, [Number(ms), before === undefined ? undefined : Number(before)]);
+      return { blocking: who, ms: Number(ms), before: before === undefined ? 'now' : Number(before) };
+    },
+    // A real click on any element of the page, e.g. a row of YTM's own queue.
+    async tap({ who, selector, nth = 0 }) {
+      await profiles[who].page.locator(selector).nth(Number(nth)).click();
+      return { tapped: selector, nth: Number(nth) };
+    },
     async seek({ who, fraction }) {
       const p = profiles[who];
       p.variant = await variantOf(p);
@@ -572,6 +596,9 @@ const HELP = `jamctl <command> [--flag value ...]   (A = host profile, B = guest
   lyrics-shift --who A|B --delta 0.25|-0.25          open Lyrics tab and click + or − with a real click
   queue-act --who A|B --index 0 --action play|remove   click a queued row's ▶ or ✕ in the Jam panel
   queue-drag --who A|B --from 2 --to 0|end [--keys true]   drag a queued row onto another (or Alt+Up/Down)
+  tap --who A|B --selector CSS [--nth 0]   real click on any element (Playwright selector syntax)
+  stall-worker --who A|B --ms 3000          keep the extension's service worker busy (fault injection)
+  block-page --who A|B --ms 1000 [--before 0.6]   keep the page's main thread busy, now or that many seconds before the song's end
   panel-key --who A|B --target input|send|tab-queue|tab-chat|tab-lyrics --key " "   real key press on a panel element
   shot --who A|B --name label [--popup true]   screenshot into the evidence dir
   eval --who A|B --js "<expression>"           evaluate in the YTM page (read-only checks)

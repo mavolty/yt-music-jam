@@ -351,6 +351,11 @@ function stepBack(play) {
   playNow(trail.at(-1), { trail: trail.slice(0, -1), from: undefined });
 }
 
+// A song's end or YTM's autoplay, reported against the write the page was
+// following, is moot once the Jam has moved on: a worker that wakes to the
+// end, the page's retry of it and the autoplay report must step the Jam once.
+const stale = (intent, play) => Boolean(intent.of && (intent.of.v !== play?.v || intent.of.by !== play?.by));
+
 function handleIntent(intent) {
   const session = mySession();
   if (!session || conn.is('ended')) return;
@@ -370,6 +375,7 @@ function handleIntent(intent) {
     case 'song':
       // A song the user picked natively, or (host only) YTM autoplay.
       if (play?.videoId === intent.song.videoId) break;
+      if (intent.auto && stale(intent, play)) break;
       if (intent.auto && popHead()) break;
       if (intent.auto && session.role !== 'host') break;
       playNow(intent.song);
@@ -392,7 +398,7 @@ function handleIntent(intent) {
       break;
     }
     case 'ended': {
-      if (session.role !== 'host') break;
+      if (session.role !== 'host' || stale(intent, play)) break;
       if (popHead()) break;
       const key = writeKey(play);
       // The page repeating itself for the same write (a tab reloaded
@@ -411,14 +417,16 @@ function handleIntent(intent) {
         }
         break;
       }
-      sendPage({ type: 'native', cmd: 'next' });
+      sendPage({ type: 'native', cmd: 'next', from: play?.videoId });
       endOfSong.go('ask', { key, timer: setTimeout(onEndWaitDue, END_STOP_AFTER) });
       break;
     }
     case 'next':
       if (popHead()) break;
-      if (session.role === 'host') sendPage({ type: 'native', cmd: 'next' });
-      else send({ t: 'native', cmd: 'next' });
+      // `from`: the song the step is from, so a player YTM already moved
+      // on does not step once more.
+      if (session.role === 'host') sendPage({ type: 'native', cmd: 'next', from: play?.videoId });
+      else send({ t: 'native', cmd: 'next', from: play?.videoId });
       break;
     case 'prev':
       if (play) stepBack(play);
@@ -694,7 +702,7 @@ function receive(message) {
   }
   if (message.t === 'native' && mySession()?.role === 'host') {
     if (message.cmd === 'next' && popHead()) return;
-    sendPage({ type: 'native', cmd: message.cmd });
+    sendPage({ type: 'native', cmd: message.cmd, from: typeof message.from === 'string' ? message.from : undefined });
   }
 }
 

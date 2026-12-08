@@ -22,6 +22,11 @@
   const END_HOLD = 0.3;
   const END_GRACE = 5; // seconds before the end in which YTM's "ended" state counts
   const ENDED_AGAIN = 6000; // ms held at the end before reporting it again
+  // How long a reported song change waits for the session's answer before the
+  // page goes back to the Jam's song. The session adopts every report, so only
+  // a lost one goes unanswered: the bridge holds an unsent message for 10 s
+  // while the worker restarts, and drops it after.
+  const REPORT_WAIT = 12000;
   const PICK_WINDOW = 6000;
   const BLOCKED_AFTER = 4000;
 
@@ -44,7 +49,7 @@
   //   idle      - not in a Jam (picks cleared, rate 1, no barrier spin)
   //   syncing   - have a target write, choosing the phase that matches YTM
   //   loading   - yt-navigate dispatched for target.videoId; retries after 6 s
-  //   reporting - local song change sent to the session; expires after 2 s
+  //   reporting - local song change sent to the session; gives up after REPORT_WAIT
   //   waiting   - right song, no media yet, before target.at (or paused)
   //   paused    - right song, media ready, target paused
   //   barrier   - right song, media ready, waiting on MessageChannel for target.at
@@ -91,6 +96,10 @@
   const active = () => Boolean(target?.videoId);
   // A write is named by (v, by): two peers can write the same v at once.
   const writeKey = play => `${play.v}|${play.by}|${play.videoId}`;
+  // The write an end or autoplay report reacts to, so the session can drop
+  // one that arrives after the Jam has moved on (a worker reading a held end,
+  // its retry and YTM's autoplay all at once once it wakes).
+  const writeOf = play => ({ v: play.v, by: play.by });
   const inPath = (event, selector) => event.composedPath().some(node => node instanceof Element && node.matches(selector));
   const findInPath = (event, selector) => event.composedPath().find(node => node instanceof Element && node.matches(selector));
 
@@ -170,7 +179,7 @@
     if (v && !v.paused) rawPause();
     follow.go('hold', { key: writeKey(target), endedAt: Date.now() });
     log('ended', id, expectedPos().toFixed(2), dur);
-    intent({ kind: 'ended' });
+    intent({ kind: 'ended', of: writeOf(target) });
   }
 
   // Ask YTM to play. If it stays paused for seconds, Chrome likely blocked
@@ -364,7 +373,7 @@
           return classify(v, id);
         }
         lastId = id;
-        if (Date.now() - follow.data.since >= 2000) {
+        if (Date.now() - follow.data.since >= REPORT_WAIT) {
           follow.go('expired', { key });
           return classify(v, id);
         }
@@ -510,7 +519,7 @@
           // Still held here: the session's answer was lost (its worker restarted,
           // or the port was down). Ask again; the session will not step twice.
           follow.go('retry', { key, endedAt: Date.now() });
-          intent({ kind: 'ended', again: true });
+          intent({ kind: 'ended', again: true, of: writeOf(target) });
         }
         return;
     }
@@ -527,7 +536,7 @@
     if (!userPicked && role !== 'host') return false; // guests follow the host's autoplay
     log('song change', id, userPicked ? 'picked' : 'auto');
     const song = songMeta(id);
-    intent({ kind: 'song', auto: !userPicked, song });
+    intent({ kind: 'song', auto: !userPicked, song, of: writeOf(target) });
     if (!song.title) setTimeout(() => intent({ kind: 'meta', song: songMeta(id) }), 400);
     return true;
   }
@@ -1014,7 +1023,13 @@
     } else if (message.type === 'native') {
       log('native', message.cmd);
       pick(null); // the session asked for this step
-      if (message.cmd === 'next') player()?.nextVideo?.();
+      // A step from a song YTM already left, or from one that ran to its
+      // end by itself (YTM's autoplay is on its way to the next one), would
+      // step past the song YTM moved to.
+      if (message.cmd === 'next') {
+        const moved = message.from && currentId() !== message.from;
+        if (!moved && !video()?.ended) player()?.nextVideo?.();
+      }
       else player()?.previousVideo?.();
     } else if (message.type === 'seed') {
       const v = video();
